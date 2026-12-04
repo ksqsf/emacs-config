@@ -117,31 +117,17 @@
      ivy-re-builders-alist)))
 
 ;; rime
-(use-package rime
+;; use rimel because it follows Emacs IME conventions, i.e. converted characters are emitted like characters.
+;; rime.el has its own insert logic and can break for certain apps like ghostel.
+(use-package rimel
   :defer t
   :custom
-  (default-input-method "rime")
-  :init
-  (when k|mac
-    (setq rime-emacs-module-header-root "/Applications/Emacs.app/Contents/Resources/include"))
-  (defun rime-menu ()
-    (interactive)
-    (let ((last-input-event (aref (kbd "C-`") 0)))
-      (rime-send-keybinding)))
-  (defun rime-moran-trad ()
-    (interactive)
-    (rime-lib-set-option "simplification" nil))
-  (defun rime-moran-simp ()
-    (interactive)
-    (rime-lib-set-option "simplification" t))
-
-  ;; Keymaps
-  (setq rime-translate-keybindings
-        '("C-f" "C-b" "C-n" "C-p" "<left>" "<right>" "<up>" "<down>" "<prior>" "<next>" "<delete>"
-          "C-`" "C-s" "C-k" "C-q" "C-k" "C-i" "C-g" "<ESC>"))
-
+  (liberime-user-data-dir (expand-file-name "var/rime" user-emacs-directory))
+  (default-input-method "rimel")
+  (rimel-show-candidate 'prompt)
   :config
-  (add-hook 'kill-emacs-hook #'rime-lib-finalize))
+  (dolist (k '("C-s" "C-`" "C-q"))
+    (add-to-list 'rimel-keymap (cons k k) t)))
 
 ;; use rime for search
 (use-package rime-regexp
