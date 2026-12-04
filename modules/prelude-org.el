@@ -14,7 +14,7 @@
 
 ;; Basic user options and special org files
 (setq org-directory "~/org")
-(setq org-agenda-files '("~/org" "~/org/Projects/"))
+(setq org-agenda-files '("~/org/Todo.org" "~/org" "~/org/Projects/"))
 (setq org-agenda-span 13)
 (setq org-agenda-start-day "-3d")
 (setq org-agenda-todo-ignore-scheduled 'future)
@@ -99,10 +99,41 @@
 (setq org-capture-templates
       '(("t" "Task"
          entry
-         (file+headline "~/org/Todo.org" "Tasks")
+         (file+headline "~/org/Todo.org" "Inbox")
          "* TODO %?
-%a")))
+%a")
+        ("a" "ABC episode" entry
+         (file+olp+datetree "~/org/abc.org")
+         "* %<%H:%M> %^{Episode}
+:PROPERTIES:
+:CONTEXT: %^{Context|work|leisure|social|daily-life|rest|other}
+:TRIGGER: %^{Trigger|task|reminder|interruption|difficulty|uncertainty|feedback|conflict|temptation|memory|unfinished|other}
+:EMOTION: %^{Emotion|aversion|anxiety|fear|anger|sadness|shame|guilt|frustration|boredom|relief|joy|unclear|none}
+:BEHAVIOR: %^{Behavior|avoidance|distraction|rumination|withdrawal|confrontation|engagement|inaction|other}
+:END:
+- A (Activating event) :: %?
+- B (Beliefs/thoughts) :: 
+- C (Emotional and behavioral response) :: 
+- Immediate consequence :: 
+- Delayed consequence :: 
+- Intervention :: 
+- Outcome :: 
+"
+         :empty-lines 1)))
 
+(defun +org-abc-count (property)
+  (let ((counts (make-hash-table :test 'equal))
+        rows)
+    (org-map-entries
+     (lambda ()
+       (when-let ((value (org-entry-get nil property)))
+         (cl-incf (gethash value counts 0))))
+     nil 'file)
+    (maphash
+     (lambda (key count)
+       (push (list key count) rows))
+     counts)
+    (sort rows (lambda (a b) (> (cadr a) (cadr b))))))
 
 ;; Babel
 (defun +org-babel-execute-src-block (&optional _arg info _params)
