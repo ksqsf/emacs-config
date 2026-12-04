@@ -101,6 +101,8 @@
     ("C-q" . ghostel-send-next-key)
     ("M-o" . nil)
     ("M-s" . nil)
+    ("C-<tab>" . nil)
+    ("C-S-<tab>" . nil)
     ("C-/" . (lambda () (interactive) (ghostel-send-string "\x1f")))))
 
 ;; Dropdown terminal
