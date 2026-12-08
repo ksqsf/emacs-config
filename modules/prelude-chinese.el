@@ -126,8 +126,13 @@
   (default-input-method "rimel")
   (rimel-show-candidate 'prompt)
   :config
-  (dolist (k '("C-s" "C-`" "C-q"))
-    (add-to-list 'rimel-keymap (cons k k) t)))
+  (dolist (k '("C-`" "C-s" "C-q" "C-t" "C-o" "C-l"))
+    (add-to-list 'rimel-keymap (cons k k) t))
+  ;; Let uppercase letters start a composition too, so rime's
+  ;; uppercase/english recognizers can handle them.
+  (define-advice rimel--composable-key-p (:around (fn key) uppercase)
+    (or (funcall fn key)
+        (and (integerp key) (>= key ?A) (<= key ?Z)))))
 
 ;; use rime for search
 (use-package rime-regexp
