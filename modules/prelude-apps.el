@@ -223,4 +223,12 @@
   (setq emms-player-list '(emms-player-mpv)
         emms-info-functions '(emms-info-native)))
 
+;; eww
+;; https://joshblais.com/blog/emacs-as-my-browser/
+(use-package eww
+  :ensure nil
+  :config
+  (setq shr-indentation 4)
+  (setq shr-max-inline-image-size '(800 . 600)))
+
 (provide 'prelude-apps)
