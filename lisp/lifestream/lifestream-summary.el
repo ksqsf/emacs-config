@@ -65,7 +65,8 @@ one, at their time."
     (pcase-dolist (`(,id ,time ,action)
                    (sqlite-select (lifestream--db)
                                   "SELECT document, time, action FROM events
-                                   WHERE time >= ? AND time <= ?"
+                                   WHERE time >= ? AND time <= ?
+                                     AND action <> 'reminder'"
                                   (list (or since 0) until)))
       (when-let* ((doc (gethash id by-id)))
         (puthash id t seen)

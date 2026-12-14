@@ -49,6 +49,9 @@
 ;;
 ;; To write another one, see `lifestream-defprovider'.
 ;;
+;; `lifestream-snooze' puts a document into the future, as a reminder: it
+;; comes back to the top of the stream at that time.
+;;
 ;; If you use Consult, `consult-buffer' offers recent documents, too; see
 ;; `lifestream-consult-buffer'.
 ;;
@@ -861,6 +864,17 @@ If the document may also have been recorded, KEY is a string as usual."
                             (error-message-string err))
                    nil))))
 
+(defun lifestream--reminders (start end)
+  "Return the documents with a reminder between START and END.
+They have the form that `lifestream--list-live' returns, but have an ID."
+  (mapcar (lambda (row) (append row (list 1 nil nil)))
+          (sqlite-select
+           (lifestream--db)
+           "SELECT d.id, d.key, d.kind, d.file, d.title, e.time
+            FROM events e JOIN documents d ON d.id = e.document
+            WHERE e.action = 'reminder' AND e.time > ? AND e.time <= ?"
+           (list start end))))
+
 (defconst lifestream--filter-keys '("kind" "in" "since" "until" "on")
   "Words that have a meaning before a colon in a filter.")
 
@@ -982,7 +996,9 @@ first time, or nil."
 (defun lifestream--candidates (as-of limit)
   "Return documents as of time AS-OF or now if nil, latest first.
 If LIMIT is nil, return all."
-  (let* ((time (or as-of (float-time)))
+  (let* ((now (float-time))
+         ;; Reminders are stored with a time in the future.
+         (time (if as-of (min as-of now) now))
          (stored (lifestream--select time (or limit -1) lifestream--visits
                                      lifestream--directory
                                      (car lifestream--around)))
@@ -1089,7 +1105,9 @@ Return one more than `lifestream--limit' if there are more."
                     (or (not lifestream--directory)
                         (string-prefix-p lifestream--directory (nth 3 doc)))
                     (funcall predicate doc)))
-             (cdr lifestream--future-cache))
+             (append (lifestream--reminders
+                      now (lifestream--day-start (1+ lifestream--future-days)))
+                     (cdr lifestream--future-cache)))
             (lambda (a b)
               (if (eq (not (nth 8 a)) (not (nth 8 b)))
                   (> (nth 5 a) (nth 5 b))
@@ -1175,11 +1193,17 @@ VISITED means that the document was only visited."
                 (not (eobp))))
     found))
 
+(defun lifestream--reminder-p (doc)
+  "Return non-nil if DOC is a reminder that is still in the future."
+  (and (car doc) (> (nth 5 doc) (float-time))))
+
 (defun lifestream--same-document-p (a b)
   "Return non-nil if A and B are lines for the same document."
   (and a b
        (if (car a)
-           (eql (car a) (car b))
+           (and (eql (car a) (car b))
+                ;; A document can be in the past and have a reminder.
+                (eq (lifestream--reminder-p a) (lifestream--reminder-p b)))
          (and (null (car b))
               (equal (nth 1 a) (nth 1 b))
               (or (stringp (nth 1 a))
@@ -1284,6 +1308,7 @@ If RESET is non-nil, move to the present instead."
   "h"   #'lifestream-history
   "S"   #'lifestream-summarize
   "v"   #'lifestream-toggle-visits
+  "z"   #'lifestream-snooze
   "D"   #'lifestream-forget
   "P"   #'lifestream-toggle-pause)
 
@@ -1747,12 +1772,101 @@ If that day is in the future, show the future up to that day."
         (and (not lifestream--visits) (or lifestream-show-visits 'dim)))
   (lifestream--refresh))
 
+(defcustom lifestream-snooze-hour 9
+  "Hour of the day when snoozed documents come back, if you give no time."
+  :type '(integer :tag "Hour"))
+
+(defvar org-time-was-given)
+(defvar org-read-date-prefer-future)
+
+(defun lifestream--read-snooze-time ()
+  "Read the time when a document is to come back, and return it as a float."
+  (require 'org)
+  (let* ((org-time-was-given nil)
+         (org-read-date-prefer-future t)
+         (time (org-read-date nil t nil "Bring back on: "
+                              (lifestream--day-start 1))))
+    (float-time
+     (if org-time-was-given
+         time
+       (let ((day (decode-time time)))
+         (setf (decoded-time-second day) 0
+               (decoded-time-minute day) 0
+               (decoded-time-hour day) lifestream-snooze-hour
+               (decoded-time-dst day) -1
+               (decoded-time-zone day) nil)
+         (encode-time day))))))
+
+(defun lifestream--delete-reminder (id)
+  "Delete the future reminder of the document with ID, if there is one."
+  (sqlite-execute (lifestream--db)
+                  "DELETE FROM events
+                   WHERE document = ? AND action = 'reminder' AND time > ?"
+                  (list id (float-time))))
+
+(defun lifestream-snooze (time)
+  "Bring the document at point back to the top of the stream at TIME.
+Until then, it is also shown in the future.  There is one reminder per
+document, so this moves an earlier one.  To cancel it, use
+\\<lifestream-view-mode-map>\\[lifestream-forget] there."
+  (interactive (progn (lifestream--check-snooze (lifestream--document-at-point))
+                      (list (lifestream--read-snooze-time)))
+               lifestream-view-mode)
+  (let ((doc (lifestream--document-at-point)))
+    (lifestream--check-snooze doc)
+    (unless (> time (float-time))
+      (user-error "That is in the past: %s" (format-time-string "%F %H:%M" time)))
+    (pcase-let* ((`(,_ ,key ,kind ,file ,title . ,_) doc)
+                 (key (if (consp key)
+                          (format "%s:%s" (lifestream-provider-name (car key))
+                                  (cdr key))
+                        key)))
+      (lifestream--flush)
+      (lifestream--call-in-transaction
+       (lambda ()
+         (when-let* ((id (caar (sqlite-select
+                                (lifestream--db)
+                                "SELECT id FROM documents WHERE key = ?"
+                                (list key)))))
+           (lifestream--delete-reminder id))
+         (lifestream--store time "reminder" (list :key key :kind kind
+                                                  :file file :title title))))
+      (lifestream--refresh)
+      (message "Back on %s: %s" (format-time-string "%a %d %b, %H:%M" time)
+               title))))
+
+(defun lifestream--check-snooze (doc)
+  "Signal an error if DOC cannot be snoozed."
+  (when (and (null (car doc))
+             (or (not (stringp (if (consp (nth 1 doc)) (cdr (nth 1 doc)) "")))
+                 (nth 8 doc)
+                 (> (nth 5 doc) (float-time))))
+    (user-error "This already has a date; change it where it comes from")))
+
 (defun lifestream-forget ()
   "Delete the history of the document at point.
+On a reminder made with `lifestream-snooze', delete only that.
 The file itself is not touched.  To keep a file from being recorded
 again, add it to `lifestream-exclude'."
   (interactive nil lifestream-view-mode)
-  (pcase-let ((`(,id ,key ,_ ,file ,title . ,_) (lifestream--document-at-point)))
+  (if (lifestream--reminder-p (lifestream--document-at-point))
+      (lifestream--forget-reminder (lifestream--document-at-point))
+    (lifestream--forget (lifestream--document-at-point))))
+
+(defun lifestream--forget-reminder (doc)
+  "Ask, and delete the reminder of DOC."
+  (when (y-or-n-p (format "Cancel the reminder for %s? " (nth 4 doc)))
+    (lifestream--delete-reminder (car doc))
+    ;; It may have been stored only for the reminder.
+    (sqlite-execute (lifestream--db)
+                    "DELETE FROM documents WHERE id = ? AND NOT EXISTS
+                     (SELECT 1 FROM events WHERE document = documents.id)"
+                    (list (car doc)))
+    (lifestream--refresh)))
+
+(defun lifestream--forget (doc)
+  "Ask, and delete the history of DOC."
+  (pcase-let ((`(,id ,key ,_ ,file ,title . ,_) doc))
     (unless id
       (user-error "Lifestream does not store this, so it cannot forget it"))
     (when (y-or-n-p (format "Forget the history of %s? " title))
