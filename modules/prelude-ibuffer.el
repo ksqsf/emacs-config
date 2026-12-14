@@ -51,6 +51,39 @@
   (use-package nerd-icons-ibuffer
     :commands (nerd-icons-ibuffer-mode)))
 
+;; Appearance, like `lifestream'
+(defun +ibuffer-prettify-group (insert name display-name filter-string format buffers)
+  "Call INSERT, and show the group as a plain heading with a count.
+The other arguments are those of `ibuffer-insert-filter-group'."
+  (let ((start (point)))
+    (funcall insert name display-name filter-string format buffers)
+    (save-excursion
+      (goto-char start)
+      (let ((end (pos-eol)))
+        (put-text-property start (+ start 2) 'display "")
+        (put-text-property (- end 2) end 'display
+                           (propertize (format "  %d" (length buffers)) 'face 'shadow))
+        ;; An empty line above, which commands do not see.
+        (let ((overlay (make-overlay start end)))
+          (overlay-put overlay 'evaporate t)
+          (overlay-put overlay 'before-string "\n"))))))
+
+(with-eval-after-load 'ibuffer
+  (advice-add 'ibuffer-insert-filter-group :around #'+ibuffer-prettify-group)
+  (set-face-attribute 'ibuffer-filter-group-name nil
+                      :inherit '(bold font-lock-keyword-face))
+  (set-face-attribute 'ibuffer-title nil :inherit 'shadow))
+
+(with-eval-after-load 'nerd-icons-ibuffer
+  (dolist (face '(nerd-icons-ibuffer-dir-face nerd-icons-ibuffer-size-face
+                  nerd-icons-ibuffer-mode-face nerd-icons-ibuffer-file-face))
+    (set-face-attribute face nil :inherit 'shadow))
+  (setq nerd-icons-ibuffer-formats
+        '((mark modified read-only locked " " (icon 2 2)
+                (name 36 36 :left :elide) "  " (mode+ 16 16 :left :elide)
+                " " (size-h 8 -1 :right) "  " filename-and-process+)
+          (mark " " (name 16 -1) " " filename))))
+
 (use-package ibuffer-project
   :disabled  ;; Not very useful
   :after (ibuffer)
