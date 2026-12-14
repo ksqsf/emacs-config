@@ -58,7 +58,8 @@
 ;;
 ;; In the stream, `/' narrows it; see `lifestream-filter'.  A narrowed stream
 ;; can be saved, as a bookmark.  `a' shows what else was going on around the
-;; time of a document, `h' its history, and `S' summarizes the stream.
+;; time of a document, `h' its history, and `S' summarizes the stream.  `G'
+;; searches what was said in the sessions of coding agents.
 ;;
 ;; This file records, and defines what providers need; lifestream-view.el
 ;; has the commands to look at the stream.
@@ -826,6 +827,7 @@ stop recording for a while."
 ;; autoload for this file must not lead to another one.
 
 (autoload 'lifestream--show "lifestream-view")
+(autoload 'lifestream-search-sessions "lifestream-search" nil t)
 
 (declare-function bookmark-get-handler "bookmark" (bookmark-name-or-record))
 (declare-function bookmark-maybe-load-default-file "bookmark" ())

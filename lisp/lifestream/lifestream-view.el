@@ -546,6 +546,7 @@ If RESET is non-nil, move to the present instead."
   "-"   #'lifestream-around-less
   "h"   #'lifestream-history
   "S"   #'lifestream-summarize
+  "G"   #'lifestream-search-sessions
   "v"   #'lifestream-toggle-visits
   "z"   #'lifestream-snooze
   "D"   #'lifestream-forget

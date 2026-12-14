@@ -140,6 +140,20 @@ NAME is its title; both may be nil."
   (let ((document (lifestream-agent-document program session name)))
     (plist-put document :id (concat program ":" (plist-get document :id)))))
 
+(defun lifestream-terminal-session-document (session)
+  "Describe SESSION, a `lifestream-agent-session'."
+  (let* ((directory (lifestream-agent-session-directory session))
+         ;; If it is gone, do not look for its project.
+         (project-find-functions (and (file-directory-p directory)
+                                      project-find-functions))
+         (default-directory directory)
+         (program (lifestream-agent-session-program session))
+         (id (lifestream-agent-session-id session)))
+    (lifestream-terminal--agent-document
+     program id
+     (lifestream-agent-logs-name program id
+                                 (lifestream-agent-session-log session)))))
+
 (defun lifestream-terminal--past (end limit directory)
   "Return the last LIMIT agent sessions before END, in DIRECTORY if non-nil."
   (let ((elsewhere (make-hash-table :test #'equal)) sessions)
@@ -163,19 +177,8 @@ NAME is its title; both may be nil."
                       session)
                 sessions))))
     (mapcar (pcase-lambda (`(,time . ,session))
-              (let* ((directory (lifestream-agent-session-directory session))
-                     ;; If it is gone, do not look for its project.
-                     (project-find-functions (and (file-directory-p directory)
-                                                  project-find-functions))
-                     (default-directory directory))
-                (append (list :time time :recorded t)
-                        (lifestream-terminal--agent-document
-                         (lifestream-agent-session-program session)
-                         (lifestream-agent-session-id session)
-                         (lifestream-agent-logs-name
-                          (lifestream-agent-session-program session)
-                          (lifestream-agent-session-id session)
-                          (lifestream-agent-session-log session))))))
+              (append (list :time time :recorded t)
+                      (lifestream-terminal-session-document session)))
             (take limit (sort sessions (lambda (a b) (> (car a) (car b))))))))
 
 (defun lifestream-terminal--input ()

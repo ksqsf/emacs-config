@@ -1259,5 +1259,96 @@
         (should (equal '("/gone/") (mapcar #'lifestream-doc-file
                                            (lifestream--past))))))))
 
+(ert-deftest lifestream-search ()
+  (require 'lifestream-search)
+  (lifestream-tests--with-env
+    (let* ((process-environment
+            (append (list (concat "CLAUDE_CONFIG_DIR=" dir "claude")
+                          (concat "CODEX_HOME=" dir "codex")
+                          (concat "PI_CODING_AGENT_DIR=" dir "pi"))
+                    process-environment))
+           (id "00000000-0000-0000-0000-00000000000")
+           (time "2026-12-01T00:00:00Z")
+           (search (lambda (&rest args)
+                     (apply #'lifestream-search-sessions args)
+                     (with-timeout (5 (ert-fail "Search did not finish"))
+                       (while lifestream-search--process
+                         (accept-process-output nil 0.01)))
+                     (let (found)
+                       (save-excursion
+                         (goto-char (point-min))
+                         (while (re-search-forward "✦ \\([a-z]+\\)" nil t)
+                           (push (match-string 1) found)))
+                       (nreverse found)))))
+      (lifestream-tests--log
+       (format "%sclaude/projects/x/%s1.jsonl" dir id)
+       `((:type "user" :cwd "/w/one" :timestamp ,time
+          :message (:role "user" :content "How do (parsers) \"work\"\nin Emacs?"))
+         (:type "assistant" :message
+          (:role "assistant" :content [(:type "thinking" :thinking "hidden")
+                                       (:type "text" :text "用树解析器 C:\\x")]))
+         (:type "user" :message
+          (:role "user" :content [(:type "tool_result" :content "toolish")]))
+         (:type "user" :isMeta t :message (:role "user" :content "metaish"))
+         (:type "user" :message
+          (:role "user" :content "<system-reminder>\ninjected</system-reminder>"))
+         (:type "api-request-blob" :message (:role "user" :content "blobbish")))
+       10)
+      (lifestream-tests--log
+       (format "%scodex/sessions/2026/12/01/rollout-x-%s2.jsonl" dir id)
+       `((:type "session_meta" :timestamp ,time :payload (:cwd "/w/two"))
+         (:type "response_item" :payload
+          (:type "message" :role "user"
+           :content [(:type "input_text" :text "# AGENTS.md instructions injected")
+                     (:type "input_text" :text "emacs please")])))
+       20)
+      (lifestream-tests--log
+       (format "%spi/sessions/x/x_%s3.jsonl" dir id)
+       `((:type "session" :cwd "/w/one/sub" :timestamp ,time)
+         (:type "message" :message
+          (:role "assistant" :content [(:type "text" :text "EMACS it is")])))
+       30)
+      (dolist (program '("rg" "grep"))
+        (when (executable-find program)
+          (cl-letf* ((find (symbol-function 'executable-find))
+                     ((symbol-function 'executable-find)
+                      (lambda (name &rest _) (and (equal name program)
+                                                  (funcall find name)))))
+            (should (equal (funcall search "emacs") '("claude" "codex" "pi")))
+            (should (equal (funcall search "emacs" "/w/one") '("claude" "pi")))
+            ;; All words, in any order, in one message.
+            (should (equal (funcall search "emacs parsers") '("claude")))
+            (should (equal (funcall search "emacs 解析") nil))
+            (should (equal (funcall search "\"emacs please\"") '("codex")))
+            (should (equal (funcall search "\"please emacs\"") nil))
+            ;; Special characters.
+            (should (equal (funcall search "(parsers)") '("claude")))
+            (should (equal (funcall search "\"\\\"work\\\"\"") '("claude")))
+            (should (equal (funcall search "解析器") '("claude")))
+            (should (equal (funcall search "C:\\x") '("claude")))
+            (dolist (word '("hidden" "toolish" "metaish" "injected" "blobbish" ".*"))
+              (should-not (funcall search word)))
+            (should (string-search "Nothing found" (buffer-string))))))
+      (should-error (lifestream-search-sessions " ") :type 'user-error)
+      (should-error (lifestream-search-sessions "\"a") :type 'user-error)
+      (funcall search "emacs")
+      (should (string-match-p "you +How do (parsers) \"work\" in Emacs\\?"
+                              (buffer-string)))
+      (should (string-search "pi:" (lifestream-doc-key
+                                    (progn (lifestream-search-next 2)
+                                           (lifestream--document-at-point)))))
+      (should-error (lifestream-search-next 1) :type 'user-error)
+      (lifestream-search-previous 2)
+      (should (string-search "claude:" (lifestream-doc-key
+                                        (lifestream--document-at-point))))
+      (should-error (lifestream-search-previous 1) :type 'user-error)
+      (should (equal "…cccc dddd eeee ffff gggg hhhh iiii word"
+                     (substring-no-properties
+                      (lifestream-search--snippet
+                       "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii word" '("WORD")))))
+      ;; Nothing is stored.
+      (should-not (lifestream-tests--docs))
+      (kill-buffer "*lifestream: search*"))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here
