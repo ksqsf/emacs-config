@@ -124,7 +124,6 @@
   (setq gnus-sum-thread-tree-indent          "  ")
   (setq gnus-sum-thread-tree-leaf-with-other "├─►")
   (setq gnus-sum-thread-tree-single-leaf     "╰─►")
-  (setq gnus-summary-line-format "%U%R %3d %[%-23,23f%] %B %s\n")
   ;; Loose threads
   (setq gnus-summary-make-false-root 'adopt)
   (setq gnus-simplify-subject-functions '(gnus-simplify-subject-re gnus-simplify-whitespace))
@@ -148,6 +147,98 @@
   (setq gnus-auto-select-first nil)
   (setq gnus-auto-select-next nil)
   (setq gnus-paging-select-next nil))
+
+;; Summary lines like those of `lifestream': headings for days, the time,
+;; the subject, and dimmed senders at the right.
+(defface +gnus-day '((t :inherit (bold font-lock-keyword-face)))
+  "Face for day headings in the summary."
+  :group 'faces)
+
+(defun +gnus-day-heading (time)
+  "Return the heading for the day of TIME."
+  (let ((text (format-time-string
+               (if (equal (format-time-string "%Y" time) (format-time-string "%Y"))
+                   "%a %d %b" "%a %d %b %Y")
+               time)))
+    (pcase (- (time-to-days nil) (time-to-days time))
+      (0 (concat "Today · " text))
+      (1 (concat "Yesterday · " text))
+      (_ text))))
+
+(defun +gnus-insert-heading (position heading first)
+  "Show HEADING above the line at POSITION, after a blank line unless FIRST.
+This is an overlay, as Gnus counts on its lines."
+  (let ((overlay (make-overlay position position)))
+    (overlay-put overlay '+gnus-day t)
+    (overlay-put overlay 'before-string
+                 (concat (if first "" "\n") (propertize heading 'face '+gnus-day) "\n"))))
+
+(defvar gnus-newsgroup-data)
+(defvar gnus-thread-sort-functions)
+(defvar gnus-show-threads)
+(declare-function gnus-date-get-time "gnus-util" (date))
+(declare-function gnus-data-pos "gnus-sum" (data))
+(declare-function gnus-data-header "gnus-sum" (data))
+(declare-function gnus-data-level "gnus-sum" (data))
+(declare-function mail-header-date "nnheader" (header))
+
+(defun +gnus-article-time (header)
+  "Return the time of the article with HEADER, or nil."
+  (and (vectorp header)
+       (let ((date (mail-header-date header)))
+         (and (stringp date) (not (equal date ""))
+              (ignore-errors (gnus-date-get-time date))))))
+
+(defun gnus-user-format-function-T (header)
+  "Return the time of day of the article with HEADER."
+  (let ((time (+gnus-article-time header)))
+    (if time (format-time-string "%H:%M" time) "")))
+
+(defun +gnus-summary-days ()
+  "Show a heading above the threads of each day.
+The day is that of the latest article.  Older ones show their date."
+  (remove-overlays (point-min) (point-max) '+gnus-day t)
+  (when (and gnus-show-threads
+             (seq-intersection (ensure-list gnus-thread-sort-functions)
+                               '(gnus-thread-sort-by-most-recent-date
+                                 gnus-thread-sort-by-date)))
+    (let ((data gnus-newsgroup-data) last (first t))
+      (while data
+        (let ((thread (list (pop data))) latest)
+          (while (and data (> (gnus-data-level (car data)) 0))
+            (push (pop data) thread))
+          (setq thread
+                (mapcar (lambda (article)
+                          (let ((time (+gnus-article-time (gnus-data-header article))))
+                            (when (and time (or (null latest) (time-less-p latest time)))
+                              (setq latest time))
+                            (cons (gnus-data-pos article) time)))
+                        (nreverse thread)))
+          (when latest
+            (let ((day (time-to-days latest)))
+              (unless (eql day last)
+                (save-excursion
+                  (goto-char (caar thread))
+                  (+gnus-insert-heading (pos-bol) (+gnus-day-heading latest) first))
+                (setq last day first nil))
+              (pcase-dolist (`(,position . ,time) thread)
+                (when (and time (/= (time-to-days time) day))
+                  (+gnus-summary-show-date position time))))))))))
+
+(defun +gnus-summary-show-date (position time)
+  "Show the date of TIME in place of the time of day at POSITION."
+  (save-excursion
+    (goto-char position)
+    (when (re-search-forward " \\([0-9][0-9]:[0-9][0-9]\\) " (pos-eol) t)
+      (with-silent-modifications
+        (put-text-property (1- (match-beginning 1)) (match-end 1) 'display
+                           (propertize (format-time-string "%d %b" time)
+                                       'face 'shadow))))))
+
+(with-eval-after-load 'gnus-sum
+  (setq gnus-face-4 'shadow
+        gnus-summary-line-format "%U%R %4{%6uT%}  %B%~(max-right 50)s%66=%4{%~(max-right 28)f%}\n")
+  (add-hook 'gnus-summary-prepared-hook #'+gnus-summary-days))
 
 (use-package message
   :ensure nil
