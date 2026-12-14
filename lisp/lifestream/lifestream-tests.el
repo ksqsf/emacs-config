@@ -1598,5 +1598,76 @@
                    (lifestream--make-doc :key (cons provider (point-marker))
                                          :file "/x"))))))
 
+(ert-deftest lifestream-search-mail ()
+  (skip-unless (and (executable-find "mu") (executable-find "notmuch")))
+  (require 'lifestream-search)
+  (lifestream-tests--with-env
+    (let* ((default-directory dir)
+           (process-environment
+            (append (list (concat "HOME=" dir) (concat "XDG_CACHE_HOME=" dir "cache")
+                          (concat "NOTMUCH_CONFIG=" dir "nm") "MAILDIR" "MUHOME")
+                    process-environment))
+           (mail (lambda (box n from subject body)
+                   (dolist (sub '("cur" "new" "tmp"))
+                     (make-directory (format "%sMail/%s/%s" dir box sub) t))
+                   (let ((coding-system-for-write 'utf-8-unix))
+                     (write-region
+                      (format "From: %s\nTo: me@x.org\nSubject: %s\nMessage-ID: <%d@x>\nDate: Mon, %d Nov 2026 10:00:00 +0000\nContent-Type: text/plain; charset=utf-8\n\n%s\n"
+                              from subject n n body)
+                      nil (format "%sMail/%s/cur/%d:2,S" dir box n)))))
+           (run (lambda (&rest args)
+                  (should (eql 0 (apply #'call-process (car args) nil nil nil (cdr args))))))
+           (search (lambda (&rest args)
+                     (apply #'lifestream-search args)
+                     (with-timeout (10 (ert-fail "Search did not finish"))
+                       (while lifestream-search--processes
+                         (accept-process-output nil 0.01)))
+                     (should-not lifestream-search--errors)
+                     (sort (mapcar (lambda (found)
+                                     (concat (lifestream-doc-title (car found)) " "
+                                             (lifestream-doc-file (car found))))
+                                   (hash-table-values lifestream-search--found))
+                           #'string<))))
+      (funcall mail "INBOX" 2 "Ann <a@x.org>" "One" "The zebra is here.")
+      (funcall mail "work" 3 "b@x.org" "Two" "zebra \"quoted words\"")
+      (write-region (format "[database]\npath=%sMail\n[new]\ntags=inbox;unread\n" dir)
+                    nil (concat dir "nm"))
+      (funcall run "mu" "init" (format "--maildir=%sMail" dir))
+      (funcall run "mu" "index")
+      (funcall run "notmuch" "new")
+      (lifestream-mode 1)
+      (lifestream-mu4e-mode 1)
+      (should (equal (funcall search "zebra") '("One ← Ann INBOX" "Two ← b@x.org work")))
+      (should (equal (funcall search "zebra quoted") '("Two ← b@x.org work")))
+      (should (equal (funcall search "\"quoted words\"") '("Two ← b@x.org work")))
+      (should (equal (funcall search "zebra in:inbox") '("One ← Ann INBOX")))
+      (should-not (funcall search "nothing"))
+      (should-not (funcall search "zebra" dir))
+      ;; The same mail in two programs is one document.
+      (lifestream-notmuch-mode 1)
+      (should (= 2 (length (funcall search "zebra"))))
+      (lifestream-mu4e-mode -1)
+      (should (equal (funcall search "zebra") '("One ← Ann inbox" "Two ← b@x.org inbox")))
+      (should-not (funcall search "nothing"))
+      (funcall search "zebra")
+      (lifestream-search-next 1)
+      (should (equal "notmuch:2@x" (lifestream-doc-key (lifestream--document-at-point))))
+      (should (= 2 (decoded-time-day (decode-time (lifestream-doc-time
+                                                   (lifestream--document-at-point))))))
+      (kill-buffer "*lifestream: search*")
+      (let ((lifestream-mail-search-limit 1))
+        (should (equal (funcall search "zebra") '("Two ← b@x.org inbox"))))
+      ;; Files that are gone cause warnings.
+      (delete-file (concat dir "Mail/work/cur/3:2,S"))
+      (should (equal (funcall search "zebra") '("One ← Ann inbox")))
+      (kill-buffer "*lifestream: search*")
+      (should-not (cl-some (lambda (buffer)
+                             (string-prefix-p " *lifestream search" (buffer-name buffer)))
+                           (buffer-list)))
+      ;; Bytes that are not text.
+      (with-temp-buffer
+        (insert "Warning: x\n[{\"a\": \"b" (string-to-multibyte "\xe4") "\"}]")
+        (should (equal (lifestream-mail-read-json) '(((a . "b\N{REPLACEMENT CHARACTER}")))))))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

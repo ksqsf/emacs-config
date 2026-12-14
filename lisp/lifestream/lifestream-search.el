@@ -22,8 +22,8 @@
 
 ;; `lifestream-search' finds the documents of your stream that contain some
 ;; words: files you have used, commits by their messages, and what was said
-;; in the sessions of coding agents.  All other documents are found by their
-;; titles.  Nothing is stored.
+;; in the sessions of coding agents, and mail with mu4e or notmuch.  All other
+;; documents are found by their titles.  Nothing is stored.
 ;;
 ;; Files are searched here, with ripgrep or grep.  Providers do the rest, see
 ;; :search in `lifestream-defprovider'.
@@ -172,11 +172,15 @@ All of WORDS must be in the file, but not in the same line."
 ;;;; Results
 
 (defun lifestream-search--key (doc)
-  "Return a string that identifies DOC."
-  (let ((key (lifestream-doc-key doc)))
-    (if (consp key)
-        (format "%s:%s" (lifestream-provider-name (car key)) (cdr key))
-      key)))
+  "Return a string that identifies DOC.
+It is the same for the same mail in different programs."
+  (let* ((key (lifestream-doc-key doc))
+         (parsed (lifestream--parse-key key)))
+    (cond ((and parsed (equal (lifestream-doc-kind doc) "mail"))
+           (concat "mail:" (string-trim (cdr parsed) "<" ">")))
+          ((consp key)
+           (format "%s:%s" (lifestream-provider-name (car key)) (cdr key)))
+          (t key))))
 
 (defun lifestream-search--add (doc matches)
   "Add DOC with MATCHES to what was found."
@@ -284,11 +288,18 @@ DOCS are all documents of the stream; PROVIDER is nil for files."
 WORDS and PREDICATE are for `lifestream-search--finish'."
   (let* ((default-directory (expand-file-name "~/"))
          (buffer (current-buffer))
+         ;; Warnings must not end up among the results.
+         (errors (make-pipe-process
+                  :name "lifestream-search-errors"
+                  :buffer (generate-new-buffer " *lifestream search errors*" t)
+                  :coding 'utf-8-unix
+                  :noquery t
+                  :sentinel #'ignore))
          (process
           (make-process
            :name "lifestream-search"
            :buffer (generate-new-buffer " *lifestream search*" t)
-           :stderr nil
+           :stderr errors
            :command (car job)
            :coding '(utf-8-unix . utf-8-unix)
            :connection-type 'pipe
@@ -297,13 +308,25 @@ WORDS and PREDICATE are for `lifestream-search--finish'."
                        (unless (process-live-p process)
                          (lifestream-search--finish
                           process buffer job words predicate))))))
+    (process-put process 'lifestream-errors errors)
     (push process lifestream-search--processes)))
+
+(defun lifestream-search--read-errors (process)
+  "Return the error messages of PROCESS, and delete their buffer."
+  (let* ((errors (process-get process 'lifestream-errors))
+         (buffer (process-buffer errors)))
+    (while (accept-process-output errors 0.05))
+    (delete-process errors)
+    (prog1 (with-current-buffer buffer
+             (truncate-string-to-width (string-trim (buffer-string)) 200))
+      (kill-buffer buffer))))
 
 (defun lifestream-search--finish (process buffer job words predicate)
   "Add what PROCESS found to BUFFER, and show all if it was the last one.
 JOB is what it ran; only documents that match PREDICATE are added.  WORDS
 were searched for."
-  (let ((output (process-buffer process)))
+  (let ((output (process-buffer process))
+        (errors (lifestream-search--read-errors process)))
     (unwind-protect
         (when (and (buffer-live-p buffer)
                    (memq process (buffer-local-value
@@ -313,12 +336,13 @@ were searched for."
               (condition-case err
                   (let ((found (with-current-buffer output
                                  (goto-char (point-min))
-                                 (funcall parse))))
+                                 (funcall parse)))
+                        (failed (> (process-exit-status process) 1)))
+                    (when (eq found t)
+                      (setq found nil failed nil))
                     ;; 1 means that nothing was found.
-                    (when (and (null found) (> (process-exit-status process) 1))
-                      (error "%s" (with-current-buffer output
-                                    (truncate-string-to-width
-                                     (string-trim (buffer-string)) 200))))
+                    (when (and (null found) failed)
+                      (error "%s" errors))
                     (pcase-dolist (`(,document . ,matches) found)
                       (let ((doc (if provider
                                      (lifestream--live-doc provider document)
@@ -450,9 +474,10 @@ were searched for."
 (defun lifestream-search (query &optional directory filter)
   "Find the documents of your stream that contain the words in QUERY.
 This searches in files that you have used, in the messages of commits, in
-what was said in sessions of coding agents, and in the titles of all
-documents.  All words must be in the document, for agents in the same
-message.  Double quotes keep words together.  Case does not matter.
+what was said in sessions of coding agents, in all mail that mu or
+notmuch know, and in the titles of all documents.  All words must be in
+the document, for agents in the same message.  Double quotes keep words
+together.  Case does not matter.
 
 QUERY can also have the terms of `lifestream-filter' that are not just
 text, for example \"sqlite kind:commit,agent since:1m\".

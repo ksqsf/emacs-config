@@ -59,7 +59,7 @@
 ;; In the stream, `/' narrows it; see `lifestream-filter'.  A narrowed stream
 ;; can be saved, as a bookmark.  `a' shows what else was going on around the
 ;; time of a document, `h' its history, and `S' summarizes the stream.  `G'
-;; searches in the contents of files, commits and agent sessions.
+;; searches in the contents of files, commits, agent sessions and mail.
 ;; `lifestream-worklog' inserts what you did on a day into an Org buffer.
 ;;
 ;; This file records, and defines what providers need; lifestream-view.el
@@ -297,7 +297,8 @@ program and its arguments, to be run in the background; see also
 `lifestream-search-grep'.  Then PARSE is called without arguments in a
 buffer with the output.  It returns a list of elements
 \(DOCUMENT . MATCHES), where DOCUMENT is as for :past, and MATCHES are
-conses of a short label and the text that matched; there may be none.
+conses of a short label and the text that matched; there may be none.  If
+the program fails when it finds nothing, PARSE returns t in that case.
 
 For example, this records the pages you read in EWW:
 

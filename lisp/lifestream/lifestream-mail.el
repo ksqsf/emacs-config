@@ -34,6 +34,11 @@
 (declare-function message-fetch-field "message" (header &optional first))
 (declare-function message-narrow-to-headers "message" ())
 
+(defcustom lifestream-mail-search-limit 200
+  "How many messages `lifestream-search' finds at most, the latest ones."
+  :group 'lifestream
+  :type 'natnum)
+
 (defconst lifestream-mail-sent-place "(sent)"
   "Place of sent messages whose folder is not known.")
 
@@ -93,6 +98,23 @@ Except for Gnus, the ID is without angle brackets."
            (lifestream-mail-name (or (message-fetch-field "To")
                                      (message-fetch-field "Newsgroups")))
            (or (message-fetch-field "Gcc") lifestream-mail-sent-place)))))))
+
+(defun lifestream-mail-query (words)
+  "Return arguments for mu and notmuch to find mail with all of WORDS."
+  (mapcar (lambda (word) (format "\"%s\"" (string-replace "\"" " " word)))
+          words))
+
+(defun lifestream-mail-read-json ()
+  "Return the JSON array in the current buffer as lists and alists, or nil."
+  ;; Headers can have bytes that are not valid text, nor JSON.
+  (goto-char (point-min))
+  (while (re-search-forward (format "[%c-%c]" #x3fff80 #x3fffff) nil t)
+    (replace-match "\N{REPLACEMENT CHARACTER}" t t))
+  (goto-char (point-min))
+  (when (re-search-forward "^\\[" nil t)
+    (goto-char (match-beginning 0))
+    (json-parse-buffer :object-type 'alist :array-type 'list
+                       :null-object nil :false-object nil)))
 
 (provide 'lifestream-mail)
 ;;; lifestream-mail.el ends here
