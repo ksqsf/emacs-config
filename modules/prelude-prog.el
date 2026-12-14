@@ -164,7 +164,9 @@ One of `lsp-mode', `eglot', or `lsp-bridge'."
   :config
   (require 'dap-lldb))
 
-(use-package dape)
+(use-package dape
+  :defer t
+  :bind-keymap ("C-x C-a" . dape-global-map))
 
 
 (use-package dumb-jump

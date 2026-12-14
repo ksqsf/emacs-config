@@ -38,3 +38,11 @@
 
 ;; Don't use all of my CPU cores
 (setq native-comp-async-jobs-number 1)
+
+;; On WSL, `exec-path' has many slow directories of Windows.  Packages look
+;; for programs when they are loaded, so leave these out during startup.
+(let ((windows (seq-filter (lambda (dir) (string-prefix-p "/mnt/" dir)) exec-path)))
+  (when windows
+    (setq exec-path (seq-difference exec-path windows))
+    (add-hook 'emacs-startup-hook
+              (lambda () (setq exec-path (append exec-path windows))))))

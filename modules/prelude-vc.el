@@ -24,7 +24,7 @@
   :bind (("C-c g" . magit-file-dispatch))
   :hook ((magit-status-mode magit-diff-mode) . buffer-disable-undo)
   :config
-  (setq magit-wip-mode +1)
+  (magit-wip-mode 1)
   (when k|mac
     (setq magit-git-executable "/usr/local/bin/git"))
   (setq magit-tramp-pipe-stty-settings 'pty))

@@ -207,6 +207,7 @@
 
 ;; emms
 (use-package emms
+  :defer t
   :config
   (emms-all)
   (setq emms-player-list '(emms-player-mpv)
@@ -214,8 +215,10 @@
 
 ;; eww
 ;; https://joshblais.com/blog/emacs-as-my-browser/
-(use-package eww
+;; Mail uses shr, too.
+(use-package shr
   :ensure nil
+  :defer t
   :config
   (setq shr-indentation 4)
   (setq shr-max-inline-image-size '(800 . 600)))

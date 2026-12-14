@@ -213,6 +213,7 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
   (chatgpt-shell-deepseek-key #'deepseek-api-key))
 
 (use-package agent-shell
+  :defer t
   :config
   (defun +agent-shell-cosmobot-config ()
     (agent-shell-make-agent-config
