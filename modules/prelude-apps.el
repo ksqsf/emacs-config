@@ -231,4 +231,16 @@
   (setq shr-indentation 4)
   (setq shr-max-inline-image-size '(800 . 600)))
 
+;; lifestream (vibeslop)
+(use-package lifestream
+  :load-path "lisp/lifestream"
+  :bind (("C-x l" . lifestream)
+         (:map project-prefix-map
+              ("l" . lifestream-project)))
+  :hook (after-init . lifestream-mode)
+  :config
+  (setq lifestream-providers t
+        lifestream-terminal-function #'lifestream-terminal-ghostel)
+  (defalias 'life 'lifestream))
+
 (provide 'prelude-apps)
