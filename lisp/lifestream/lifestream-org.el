@@ -40,6 +40,11 @@
 (declare-function org-get-outline-path "org" (&optional with-self use-cache))
 (declare-function org-id-find "org-id" (id &optional markerp))
 (declare-function org-link-display-format "ol" (s))
+(declare-function org-agenda-file-p "org" (&optional file))
+(declare-function org-deadline "org" (arg &optional time))
+(declare-function org-entry-is-done-p "org" ())
+(declare-function org-get-repeat "org" (&optional timestamp))
+(declare-function org-schedule "org" (arg &optional time))
 (defvar org-capture-last-stored-marker)
 (defvar org-clock-out-removed-last-clock)
 (defvar org-done-keywords)
@@ -130,6 +135,69 @@ Unlike `org-find-olp', allow links in headings, and duplicate headings."
     (message "The entry was renamed, moved or deleted")
     nil))
 
+(defun lifestream-org--set-date (property time all-day)
+  "Set PROPERTY, SCHEDULED or DEADLINE, of the entry at point to TIME.
+If ALL-DAY is non-nil, use only the day, and keep the time of day that the
+old date has, if any.  Org keeps repeaters."
+  (let* ((old (org-entry-get nil property))
+         (clock (cond ((not all-day) (format-time-string "%H:%M" time))
+                      ((and old (string-match
+                                 "[0-9]\\{1,2\\}:[0-9]\\{2\\}\\(?:-[0-9:]+\\)?" old))
+                       (match-string 0 old))))
+         (date (concat (format-time-string "%F" time) (and clock " ") clock))
+         (repeat (and old (org-get-repeat old))))
+    (when (and repeat
+               (not (y-or-n-p (format "This repeats (%s).  Move all of it? "
+                                      repeat))))
+      (user-error "Not changed"))
+    (if (equal property "DEADLINE")
+        (org-deadline nil date)
+      (org-schedule nil date))))
+
+(defun lifestream-org--snooze-at (marker kind time all-day)
+  "Give the entry at MARKER the date TIME in its file.
+KIND is that of the document, and ALL-DAY as in `lifestream-snooze'.
+Return a value for :snooze.  Save the file, unless it had other changes."
+  (with-current-buffer (marker-buffer marker)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char marker)
+        (cond
+         ((org-entry-is-done-p) nil)
+         ((equal kind "event")
+          (user-error "This is an event, not a task; change its date in the file"))
+         (t
+          (let ((modified (buffer-modified-p))
+                (title (org-link-display-format (org-get-heading t t t t)))
+                (property (if (and (equal kind "deadline")
+                                   (y-or-n-p "Move the deadline (n: only \
+schedule the task)? "))
+                              "DEADLINE"
+                            "SCHEDULED")))
+            (lifestream-org--set-date property time all-day)
+            (unless modified (save-buffer))
+            (message "%s %s: %s%s"
+                     (if (equal property "DEADLINE") "Deadline" "Scheduled")
+                     (format-time-string (if all-day "%a %d %b" "%a %d %b, %H:%M")
+                                         time)
+                     title
+                     (if modified " (not saved, the file had other changes)" ""))
+            ;; Otherwise, nothing would show the date.
+            (if (and (bound-and-true-p lifestream-org-agenda-mode)
+                     (org-agenda-file-p
+                      (buffer-file-name (buffer-base-buffer))))
+                t
+              'remind))))))))
+
+(defun lifestream-org--snooze (id file kind time all-day)
+  "Schedule the entry with ID, which was in FILE, at TIME.
+KIND and ALL-DAY are as in `lifestream-org--snooze-at'."
+  (lifestream-org--snooze-at
+   (or (lifestream-org--find id file)
+       (user-error "The entry was renamed, moved or deleted"))
+   kind time all-day))
+
 ;;;###autoload (autoload 'lifestream-org-mode "lifestream-org" nil t)
 (lifestream-defprovider org
   "Add Org entries to Lifestream when they are done, clocked or captured."
@@ -140,6 +208,7 @@ Unlike `org-find-olp', allow links in headings, and duplicate headings."
             (org-capture-after-finalize-hook "capture"
                                              lifestream-org--captured))
   :open #'lifestream-org--open
+  :snooze #'lifestream-org--snooze
   :link (lambda (id file)
           (pcase (car (read-from-string id))
             (`(id ,id) (concat "id:" id))

@@ -44,6 +44,8 @@
                   (&optional no-tags no-todo no-priority no-comment))
 (declare-function org-link-display-format "ol" (s))
 (declare-function org-today "org" ())
+(declare-function lifestream-org--snooze-at "lifestream-org"
+                  (marker kind time all-day))
 (defvar org-agenda-buffer)
 (defvar org-agenda-current-date)
 (defvar org-agenda-markers)
@@ -126,10 +128,21 @@ Include overdue ones."
       (org-agenda-reset-markers))
     documents))
 
+(defun lifestream-org-agenda--check (marker)
+  "Signal an error if MARKER is not valid any more."
+  (unless (and (markerp marker) (marker-buffer marker))
+    (user-error "The file of this entry was closed; refresh the stream")))
+
+(defun lifestream-org-agenda--snooze (marker _file kind time all-day)
+  "Change the date of the entry at MARKER to TIME.
+KIND and ALL-DAY are as in `lifestream-org--snooze-at'."
+  (lifestream-org-agenda--check marker)
+  (require 'lifestream-org)
+  (lifestream-org--snooze-at marker kind time all-day))
+
 (defun lifestream-org-agenda--open (marker _file)
   "Reveal the entry at MARKER and return MARKER."
-  (unless (and (markerp marker) (marker-buffer marker))
-    (user-error "The file of this entry was closed; refresh the stream"))
+  (lifestream-org-agenda--check marker)
   (with-current-buffer (marker-buffer marker)
     (save-excursion
       (save-restriction
@@ -143,7 +156,8 @@ Include overdue ones."
   "Show the Org agenda as the future in Lifestream."
   :glyph "◷"
   :future #'lifestream-org-agenda--future
-  :open #'lifestream-org-agenda--open)
+  :open #'lifestream-org-agenda--open
+  :snooze #'lifestream-org-agenda--snooze)
 
 (provide 'lifestream-org-agenda)
 ;;; lifestream-org-agenda.el ends here
