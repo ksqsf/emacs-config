@@ -54,12 +54,24 @@
   "Function to start a new terminal in `default-directory'.
 Called without arguments, it must return the terminal's buffer."
   :group 'lifestream
-  :type 'function)
+  :type '(choice (function-item lifestream-terminal-shell)
+                 (function-item lifestream-terminal-ghostel)
+                 function))
 
 (defun lifestream-terminal-shell ()
   "Start a new \\[shell] in `default-directory' and return its buffer."
   (save-window-excursion
     (shell (generate-new-buffer-name "*shell*"))))
+
+(declare-function ghostel "ghostel" (&optional arg))
+(declare-function ghostel-send-string "ghostel" (string &optional raw))
+
+(defun lifestream-terminal-ghostel ()
+  "Start a new Ghostel terminal in `default-directory' and return its buffer."
+  (require 'ghostel)
+  (save-window-excursion
+    ;; Without an argument, it would switch to an existing one.
+    (ghostel '(4))))
 
 (defconst lifestream-terminal--interpreters
   '("node" "bun" "deno" "npm" "npx" "python" "python3" "uv" "uvx" "sh" "bash")
@@ -203,11 +215,13 @@ Keys are the only thing that all terminal packages have in common."
 (defun lifestream-terminal--type (buffer command)
   "Type COMMAND in the terminal BUFFER, without running it."
   (with-current-buffer buffer
-    (if (derived-mode-p 'comint-mode)
-        (progn (goto-char (point-max))
-               (insert command))
-      (when-let* ((process (get-buffer-process buffer)))
-        (process-send-string process command)))))
+    (cond ((derived-mode-p 'comint-mode)
+           (goto-char (point-max))
+           (insert command))
+          ((derived-mode-p 'ghostel-mode)
+           (ghostel-send-string command))
+          ((get-buffer-process buffer)
+           (process-send-string (get-buffer-process buffer) command)))))
 
 (defun lifestream-terminal--open (id directory)
   "Return the buffer of the terminal or agent with ID.
