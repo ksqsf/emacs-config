@@ -5,7 +5,7 @@
 (use-package completion
   :ensure nil
   :custom
-  (completion-styles '(orderless))
+  (completion-styles '(orderless))      ; Later `+fuzzy', see below.
   (completions-detailed t)
   (minibuffer-visible-completions t)
   (completions-group t)
@@ -22,6 +22,181 @@
      orderless-initialism               ; Match a component as an initialism.
      orderless-regexp))                 ; Match a component as a regexp.
   (orderless-smart-case t))
+
+;; Fuzzy matching, everywhere.  Orderless finds the candidates: words can be
+;; in any order, and `!' and so on work as usual, but words can also leave
+;; out letters.  Then the best matches come first: those at the starts of
+;; words, like gp for ghostel-project, and then the others, scored by Emacs
+;; as for its style `flex'.  In file names, matches in the last part win.
+(require 'cl-lib)
+(defvar orderless-matching-styles)
+(defvar orderless-component-separator)
+(defvar vertico-sort-function)
+
+(defun +fuzzy-starts-regexp (word)
+  "Return a regexp for WORD, typed as the starts of words.
+Each letter follows the one before it, or starts another word."
+  (let ((first t))
+    (mapconcat (lambda (char)
+                 (let ((letter (format "\\(%s\\)" (regexp-quote (string char)))))
+                   (prog1 (cond ((not first)
+                                 (concat "\\(?:.*?[^[:alnum:]]\\)??" letter))
+                                ((string-match-p "[[:alnum:]]" (string char))
+                                 (concat "\\(?:\\`\\|[^[:alnum:]]\\)" letter))
+                                (t letter))
+                     (setq first nil))))
+               word "")))
+
+(defun +fuzzy-match-starts (word regexp string)
+  "Return (COST . POSITIONS) if WORD matches the starts of words in STRING.
+REGEXP is from `+fuzzy-starts-regexp'.  The cost is 10 for each word of
+STRING without a match, so initials of the whole name are the best."
+  (let ((case-fold-search completion-ignore-case))
+    (when (string-match regexp string)
+      (let ((positions (cl-loop for group from 1 to (length word)
+                                collect (match-beginning group)))
+            (start 0) (missed 0))
+        (while (string-match "[[:alnum:]]+" string start)
+          (let ((beginning (match-beginning 0)))
+            (setq start (match-end 0))
+            (unless (cl-loop for position in positions
+                             thereis (and (<= beginning position)
+                                          (< position start)))
+              (setq missed (1+ missed)))))
+        (cons (* 10 missed) positions)))))
+
+(defun +fuzzy-match-part (word regexp string)
+  "Return (COST . POSITIONS) of WORD in STRING, or nil.
+REGEXP is as for `+fuzzy-match-starts'."
+  (or (+fuzzy-match-starts word regexp string)
+      (when-let* ((match (completion--flex-cost word string t)))
+        (cons (+ 200 (car match)) (cdr match)))))
+
+(defun +fuzzy-match (word regexp string name)
+  "Return (COST . POSITIONS) of WORD in STRING, or nil.
+REGEXP is as for `+fuzzy-match-starts'.  Prefer a match after the
+position NAME."
+  (if-let* (((or (= name 0) (not (string-search "/" word))))
+            (match (+fuzzy-match-part word regexp (substring string name))))
+      (if (= name 0) match
+        (cons (car match) (mapcar (lambda (position) (+ position name))
+                                  (cdr match))))
+    (when-let* (((> name 0))
+                (match (+fuzzy-match-part word regexp string)))
+      (cons (+ 1000 (car match)) (cdr match)))))
+
+(defun +fuzzy-score (words string)
+  "Return (COST . POSITIONS) of WORDS in STRING; a lower cost is better.
+WORDS are lists of a word, whether to ignore its case, and its regexp from
+`+fuzzy-starts-regexp'.  Each of them matches other letters than those before it, if possible."
+  (let ((name (if (and (string-search "/" string)
+                       (string-match "\\`[^ ]*/\\([^ /]+/?\\)\\'" string))
+                  (match-beginning 1)
+                0))
+        (rest string) (cost 0) positions)
+    (while words
+      (let* ((word (nth 0 (car words)))
+             (completion-ignore-case (nth 1 (car words)))
+             (regexp (nth 2 (car words)))
+             (match (or (+fuzzy-match word regexp rest name)
+                        (when-let* (((not (eq rest string)))
+                                    (match (+fuzzy-match word regexp string name)))
+                          (cons (+ 2000 (car match)) (cdr match)))
+                        ;; It matches only as a regexp.
+                        '(3000))))
+        (setq cost (+ cost (car match))
+              positions (append (cdr match) positions)
+              words (cdr words))
+        (when (and words (cdr match))
+          (when (eq rest string)
+            (setq rest (copy-sequence string)))
+          (dolist (position (cdr match))
+            (aset rest position ?\0)))))
+    (cons cost (delete-dups positions))))
+
+(defun +fuzzy-highlight (regexps string)
+  "Highlight what matched in STRING, also REGEXPS, and return it."
+  (when regexps
+    (setq string (car (orderless-highlight-matches regexps (list string)))))
+  (dolist (position (cdr (get-text-property 0 '+fuzzy-score string)) string)
+    (add-face-text-property position (1+ position) 'completions-common-part
+                            nil string)))
+
+(defun +fuzzy-all-completions (string table pred _point)
+  "Return the completions of STRING in TABLE that satisfy PRED, with scores."
+  (let* ((orderless-matching-styles '(orderless-regexp orderless-flex))
+         (found (orderless-filter string table pred))
+         ;; In file names, only what is after the last slash is completed.
+         (start (car (completion-boundaries string table pred "")))
+         (input (substring string start))
+         words others)
+    (dolist (word (if (functionp orderless-component-separator)
+                      (funcall orderless-component-separator input)
+                    (split-string input orderless-component-separator t)))
+      (cond ((string-empty-p word))
+            ;; Regexps, and words with a meaning for Orderless, like !this.
+            ((string-match-p "\\`[!&%,=^~]\\|[!&%,=^~]\\'\\|[][\\*+?$]" word)
+             (push word others))
+            (t (push (list word
+                           (let ((case-fold-search nil))
+                             (not (string-match-p "[[:upper:]]" word)))
+                           (+fuzzy-starts-regexp word))
+                     words))))
+    (when words
+      ;; The longest word is the hardest to match, so it chooses first.
+      (setq words (sort words :key (lambda (word) (- (length (car word))))))
+      (setq found (mapcar (lambda (candidate)
+                            (propertize candidate '+fuzzy-score
+                                        (+fuzzy-score words candidate)))
+                          found)))
+    (when found
+      (let ((highlight (apply-partially
+                        #'+fuzzy-highlight
+                        (and others (cdr (orderless-compile
+                                          (string-join (nreverse others) " ")))))))
+        (if completion-lazy-hilit
+            (setq completion-lazy-hilit-fn highlight)
+          (setq found (mapcar (lambda (candidate)
+                                (funcall highlight (copy-sequence candidate)))
+                              found))))
+      (nconc found start))))
+
+(defun +fuzzy-try-completion (string table pred point)
+  "Complete STRING in TABLE with PRED and POINT if there is only one match."
+  (let ((orderless-matching-styles '(orderless-regexp orderless-flex)))
+    (orderless-try-completion string table pred point)))
+
+(defun +fuzzy-adjust-metadata (metadata)
+  "Make METADATA sort completions by their score.
+Those with the same score stay in the usual order, recent ones first."
+  (let ((sort-usual (or (completion-metadata-get metadata 'display-sort-function)
+                        (bound-and-true-p vertico-sort-function)
+                        #'identity)))
+    `(metadata
+      (display-sort-function
+       . ,(lambda (candidates)
+            (let ((candidates (funcall sort-usual candidates)))
+              (if (and candidates (get-text-property 0 '+fuzzy-score (car candidates)))
+                  (sort candidates
+                        :key (lambda (candidate)
+                               (car (get-text-property 0 '+fuzzy-score candidate))))
+                candidates))))
+      ,@(cdr metadata))))
+
+;; These run for every candidate.
+(dolist (function '(+fuzzy-match-starts +fuzzy-match-part +fuzzy-match
+                    +fuzzy-score +fuzzy-all-completions))
+  (unless (compiled-function-p (symbol-function function))
+    (byte-compile function)))
+
+(add-to-list 'completion-styles-alist
+             '(+fuzzy +fuzzy-try-completion +fuzzy-all-completions
+                      "Words in any order, each matched fuzzily, best first."))
+(put '+fuzzy 'completion--adjust-metadata #'+fuzzy-adjust-metadata)
+(setq completion-styles '(+fuzzy))
+;; In lines of text, almost everything would match, and their order matters.
+(dolist (category '(consult-location consult-grep))
+  (add-to-list 'completion-category-overrides `(,category (styles orderless))))
 
 (use-package vertico
   :hook (after-init . vertico-mode)
