@@ -645,7 +645,11 @@
       (should (equal (funcall titles (- now 2100.0) 9) '("First 提交")))
       ;; A commit that was replaced, but is still on another branch.
       (lifestream-tests--git repo "branch" "old")
-      (lifestream-tests--git repo "commit" "--amend" "--allow-empty" "-m" "Second")
+      (let ((process-environment
+             (cons (format "GIT_COMMITTER_DATE=@%d +0000" (- now 1999))
+                   process-environment)))
+        (lifestream-tests--git repo "commit" "--amend" "--allow-empty"
+                               "-m" "Second"))
       (should (equal (funcall titles nil 9) '("f" "Second" "First 提交")))
       (let ((lifestream-git-all-branches t))
         (should (equal (funcall titles nil 9)
@@ -1270,9 +1274,9 @@
            (id "00000000-0000-0000-0000-00000000000")
            (time "2026-12-01T00:00:00Z")
            (search (lambda (&rest args)
-                     (apply #'lifestream-search-sessions args)
+                     (apply #'lifestream-search args)
                      (with-timeout (5 (ert-fail "Search did not finish"))
-                       (while lifestream-search--process
+                       (while lifestream-search--processes
                          (accept-process-output nil 0.01)))
                      (let (found)
                        (save-excursion
@@ -1308,6 +1312,8 @@
          (:type "message" :message
           (:role "assistant" :content [(:type "text" :text "EMACS it is")])))
        30)
+      (lifestream-mode 1)
+      (lifestream-terminal-mode 1)
       (dolist (program '("rg" "grep"))
         (when (executable-find program)
           (cl-letf* ((find (symbol-function 'executable-find))
@@ -1315,6 +1321,8 @@
                       (lambda (name &rest _) (and (equal name program)
                                                   (funcall find name)))))
             (should (equal (funcall search "emacs") '("claude" "codex" "pi")))
+            (should (equal (funcall search "emacs -in:two") '("claude" "pi")))
+            (should-not (funcall search "emacs kind:file"))
             (should (equal (funcall search "emacs" "/w/one") '("claude" "pi")))
             ;; All words, in any order, in one message.
             (should (equal (funcall search "emacs parsers") '("claude")))
@@ -1323,14 +1331,14 @@
             (should (equal (funcall search "\"please emacs\"") nil))
             ;; Special characters.
             (should (equal (funcall search "(parsers)") '("claude")))
-            (should (equal (funcall search "\"\\\"work\\\"\"") '("claude")))
             (should (equal (funcall search "解析器") '("claude")))
             (should (equal (funcall search "C:\\x") '("claude")))
             (dolist (word '("hidden" "toolish" "metaish" "injected" "blobbish" ".*"))
               (should-not (funcall search word)))
             (should (string-search "Nothing found" (buffer-string))))))
-      (should-error (lifestream-search-sessions " ") :type 'user-error)
-      (should-error (lifestream-search-sessions "\"a") :type 'user-error)
+      (should-error (lifestream-search " ") :type 'user-error)
+      (should-error (lifestream-search "kind:agent") :type 'user-error)
+      (should-error (lifestream-search "a since:x") :type 'user-error)
       (funcall search "emacs")
       (should (string-match-p "you +How do (parsers) \"work\" in Emacs\\?"
                               (buffer-string)))
@@ -1348,6 +1356,67 @@
                        "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii word" '("WORD")))))
       ;; Nothing is stored.
       (should-not (lifestream-tests--docs))
+      (kill-buffer "*lifestream: search*"))))
+
+(ert-deftest lifestream-search-files-and-commits ()
+  (require 'lifestream-search)
+  (lifestream-tests--with-env
+    (let* ((repo (expand-file-name "repo/" dir))
+           (a (expand-file-name "repo/a.txt" dir))
+           (b (expand-file-name "b.txt" dir))
+           (search (lambda (&rest args)
+                     (apply #'lifestream-search args)
+                     (with-timeout (5 (ert-fail "Search did not finish"))
+                       (while lifestream-search--processes
+                         (accept-process-output nil 0.01)))
+                     (should-not lifestream-search--errors)
+                     (sort (mapcar (lambda (found) (lifestream-doc-title (car found)))
+                                   (hash-table-values lifestream-search--found))
+                           #'string<))))
+      (make-directory repo)
+      (lifestream-tests--git repo "init" "-q")
+      (lifestream-tests--git repo "config" "user.email" "me@x.org")
+      (lifestream-tests--git repo "config" "user.name" "Me")
+      (lifestream-tests--git repo "commit" "--allow-empty" "-m"
+                             "Subject one\n\nThe body has a Zebra.\nAnd more.")
+      (lifestream-tests--git repo "commit" "--allow-empty" "-m" "Other")
+      (lifestream-mode 1)
+      (lifestream-git-mode 1)
+      (lifestream-eww-mode 1)
+      (lifestream-tests--save a "first\nzebra here\nlast (x)\nstripes, zebra\n")
+      (lifestream-tests--save b "stripes\n")
+      (write-region "zebra" nil (expand-file-name "repo/unused.txt" dir))
+      (lifestream-record 'eww "visit" '(:id "http://x" :file "x" :title "Zebras!"))
+      (dolist (program '("rg" "grep"))
+        (when (executable-find program)
+          (cl-letf* ((find (symbol-function 'executable-find))
+                     ((symbol-function 'executable-find)
+                      (lambda (name &rest _)
+                        (and (member name (list program "git"))
+                             (funcall find name)))))
+            (should (equal (funcall search "zebra") '("Subject one" "Zebras!" "a.txt")))
+            (should (equal (funcall search "STRIPES") '("a.txt" "b.txt")))
+            ;; Words can be in different lines of a file or message.
+            (should (equal (funcall search "zebra first") '("a.txt")))
+            (should (equal (funcall search "zebra subject") '("Subject one")))
+            (should-not (funcall search "zebra nothing"))
+            (should (equal (funcall search "(x)") '("a.txt")))
+            (should-not (funcall search "z.bra"))
+            ;; Filters, in the query and of the stream.
+            (should (equal (funcall search "zebra kind:commit") '("Subject one")))
+            (should (equal (funcall search "zebra" nil "-kind:commit,web") '("a.txt")))
+            (should (equal (funcall search "stripes" repo) '("a.txt"))))))
+      ;; The line with most words comes first, and opens there.
+      (funcall search "zebra stripes")
+      (goto-char (point-min))
+      (should (re-search-forward "^ +4 +stripes, zebra\n +2 +zebra here" nil t))
+      (beginning-of-line)
+      (lifestream-search-open)
+      (should (equal a buffer-file-name))
+      (should (looking-at "zebra here"))
+      ;; A file that is gone is no problem.
+      (delete-file b)
+      (should (equal (funcall search "stripes") '("a.txt")))
       (kill-buffer "*lifestream: search*"))))
 
 (provide 'lifestream-tests)

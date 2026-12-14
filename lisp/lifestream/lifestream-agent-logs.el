@@ -225,5 +225,108 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
                                   :resume)))
     (format command (shell-quote-argument id))))
 
+;;;; Searching
+
+(declare-function lifestream-search-grep "lifestream-search"
+                  (patterns files &rest options))
+(declare-function lifestream-search-next-line "lifestream-search" ())
+
+(defconst lifestream-agent-logs--injected
+  (rx bos (* space)
+      (or "# AGENTS.md"
+          (seq "<" (or "system-reminder" "task-notification" "command-"
+                       "local-command-" "bash-" "environment_context"
+                       "user_instructions" "subagent_notification"
+                       "turn_aborted" "recommended_plugins"
+                       "codex_internal_context" "skill"))))
+  "Regexp for the start of text in user messages that the user did not write.")
+
+(defun lifestream-agent-logs--regexp (words)
+  "Return an extended regexp for lines of a log that may match WORDS.
+It looks for the longest word only, in a message of the user or agent."
+  (let* ((word (car (sort (copy-sequence words)
+                          (lambda (a b) (> (length a) (length b))))))
+         ;; As it is written inside of a JSON string.
+         (json (substring (decode-coding-string (json-serialize word) 'utf-8)
+                          1 -1)))
+    (concat "\"role\": ?\"(user|assistant)\".*"
+            (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&" json))))
+
+(defun lifestream-agent-logs--message (entry)
+  "Return (ROLE . TEXT) of the log ENTRY, an alist, or nil.
+The programs use about the same format for messages."
+  (let-alist entry
+    (let* ((message (pcase .type
+                      ((or "user" "assistant" "message") .message)
+                      ("response_item" .payload)))
+           (role (alist-get 'role message))
+           (content (alist-get 'content message)))
+      (when (and (member role '("user" "assistant"))
+                 (not (eq t .isMeta)))
+        (let ((texts (cl-remove-if-not
+                      #'stringp
+                      (if (stringp content) (list content)
+                        (mapcar (lambda (part)
+                                  (and (member (alist-get 'type part)
+                                               '("text" "input_text" "output_text"))
+                                       (alist-get 'text part)))
+                                content)))))
+          (when (equal role "user")
+            (setq texts (cl-remove-if
+                         (lambda (text)
+                           (string-match-p lifestream-agent-logs--injected text))
+                         texts)))
+          (and texts (cons role (string-join texts "\n"))))))))
+
+(defun lifestream-agent-logs--matches (words)
+  "Return the messages with all WORDS in the output in the current buffer.
+The value is a hash table from logs to lists of (ROLE . TEXT), last first."
+  (let ((matches (make-hash-table :test #'equal))
+        (case-fold-search t)
+        (regexps (mapcar #'regexp-quote words)))
+    (while-let ((log (lifestream-search-next-line)))
+      (when-let* ((message (lifestream-agent-logs--message
+                            (ignore-errors
+                              (json-parse-buffer :object-type 'alist
+                                                 :array-type 'list
+                                                 :null-object nil
+                                                 :false-object nil))))
+                  ((cl-every (lambda (regexp)
+                               (string-match-p regexp (cdr message)))
+                             regexps)))
+        (push (cons (if (equal (car message) "user") "you" "agent")
+                    (cdr message))
+              (gethash log matches))))
+    matches))
+
+(defun lifestream-agent-logs-search (words directory describe)
+  "Return jobs that search the sessions in DIRECTORY for WORDS.
+This is for :search in `lifestream-defprovider'.  DESCRIBE is called with a
+session and returns a document.  What tools were called with and what they
+printed is not searched, nor is text that the programs add to messages."
+  (when-let* ((sessions
+               (cl-loop for (program) in lifestream-agent-logs
+                        append (lifestream-agent-logs-sessions program)))
+              (sessions
+               (if directory
+                   (cl-remove-if-not
+                    (lambda (session)
+                      (string-prefix-p
+                       directory (lifestream-agent-session-directory session)))
+                    sessions)
+                 sessions)))
+    (list
+     (cons (lifestream-search-grep
+            (list (lifestream-agent-logs--regexp words))
+            (mapcar #'lifestream-agent-session-log sessions)
+            'regexp 'text)
+           (lambda ()
+             (let ((matches (lifestream-agent-logs--matches words)))
+               (cl-loop for session in sessions
+                        for found = (gethash (lifestream-agent-session-log session)
+                                             matches)
+                        when found
+                        collect (cons (funcall describe session) found))))))))
+
 (provide 'lifestream-agent-logs)
 ;;; lifestream-agent-logs.el ends here

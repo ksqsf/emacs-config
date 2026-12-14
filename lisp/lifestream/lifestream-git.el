@@ -71,31 +71,64 @@ In large repositories, looking further for your commits takes long."
         (cl-pushnew root roots :test #'equal)))
     (nreverse roots)))
 
+(defun lifestream-git--arguments (root end format &rest options)
+  "Return arguments for Git to list the commits in ROOT before time END.
+FORMAT is for each commit; they are separated by null characters.  OPTIONS
+are more options for \"git log\"."
+  (let ((author (if (eq lifestream-git-author 'user)
+                    (when-let* ((email (lifestream-git--call
+                                        root "config" "user.email")))
+                      (format "<%s>" (string-trim email)))
+                  lifestream-git-author)))
+    `("--no-pager" "log" "HEAD"
+      ,@(and lifestream-git-all-branches '("--branches"))
+      "--no-merges" "--no-show-signature" "--no-color" "-z"
+      ,(concat "--format=" format)
+      ,(format "--until=@%d" end)
+      ,(format "--since=@%d" (max 0 (- end (* lifestream-git-days 86400))))
+      "--fixed-strings"
+      ,@(and author (list (concat "--author=" author)))
+      ,@options
+      "--")))
+
 (defun lifestream-git--log (root end limit)
   "Return at most LIMIT commits in ROOT before time END."
-  (let* ((author (if (eq lifestream-git-author 'user)
-                     (when-let* ((email (lifestream-git--call
-                                         root "config" "user.email")))
-                       (format "<%s>" (string-trim email)))
-                   lifestream-git-author))
-         (output (apply #'lifestream-git--call root
-                        `("--no-pager" "log" "HEAD"
-                          ,@(and lifestream-git-all-branches '("--branches"))
-                          "--no-merges" "--no-show-signature" "--no-color"
-                          "--format=%H %ct %s" "-z"
-                          ,(format "--max-count=%d" limit)
-                          ,(format "--until=@%d" end)
-                          ,(format "--since=@%d"
-                                   (max 0 (- end (* lifestream-git-days 86400))))
-                          ,@(and author (list "--fixed-strings"
-                                              (concat "--author=" author)))
-                          "--"))))
+  (let ((output (apply #'lifestream-git--call root
+                       (lifestream-git--arguments
+                        root end "%H %ct %s" (format "--max-count=%d" limit)))))
     (cl-loop for line in (split-string (or output "") "\0" t)
              when (string-match "\\`\\([^ ]+\\) \\([0-9]+\\) \\(.*\\)" line)
              collect (list :id (match-string 1 line)
                            :time (float (string-to-number (match-string 2 line)))
                            :title (match-string 3 line)
                            :file root))))
+
+(defun lifestream-git--search (words directory)
+  "Return jobs that search commit messages in DIRECTORY for WORDS."
+  (when (executable-find "git")
+    (mapcar
+     (lambda (root)
+       (cons `("git" "-C" ,root
+               ,@(apply #'lifestream-git--arguments root (float-time)
+                        "%H %ct %s%n%b" "--all-match" "--regexp-ignore-case"
+                        (mapcar (lambda (word) (concat "--grep=" word)) words)))
+             (lambda () (lifestream-git--found root words))))
+     (lifestream-git--roots directory))))
+
+(defun lifestream-git--found (root words)
+  "Return the commits of ROOT in the current buffer, with lines with WORDS."
+  (let ((case-fold-search t))
+    (cl-loop
+     for commit in (split-string (buffer-string) "\0" t)
+     when (string-match "\\`\\([^ ]+\\) \\([0-9]+\\) \\(.*\\)" commit)
+     collect (cons (list :id (match-string 1 commit)
+                         :time (float (string-to-number (match-string 2 commit)))
+                         :title (match-string 3 commit)
+                         :file root)
+                   ;; The title is shown anyway.
+                   (cl-loop for line in (cdr (split-string commit "\n" t))
+                            when (string-match-p (regexp-opt words) line)
+                            collect (cons "" line))))))
 
 (defun lifestream-git--past (end limit directory)
   "Return the last LIMIT commits before END, in DIRECTORY if non-nil."
@@ -130,6 +163,7 @@ In large repositories, looking further for your commits takes long."
   :kind "commit"
   :glyph "◆"
   :past #'lifestream-git--past
+  :search #'lifestream-git--search
   :open #'lifestream-git--open)
 
 (provide 'lifestream-git)

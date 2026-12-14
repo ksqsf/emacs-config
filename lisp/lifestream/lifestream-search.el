@@ -1,4 +1,4 @@
-;;; lifestream-search.el --- Search the sessions of coding agents  -*- lexical-binding: t; -*-
+;;; lifestream-search.el --- Search in the contents of documents  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  ksqsf
 
@@ -20,21 +20,25 @@
 
 ;;; Commentary:
 
-;; `lifestream-search-sessions' finds the sessions in which you or the agent
-;; said something.  It reads the logs of the agents, see
-;; `lifestream-agent-logs', with ripgrep or grep.  Nothing is stored.
+;; `lifestream-search' finds the documents of your stream that contain some
+;; words: files you have used, commits by their messages, and what was said
+;; in the sessions of coding agents.  All other documents are found by their
+;; titles.  Nothing is stored.
 ;;
-;; What tools were called with and what they printed is not searched, nor is
-;; text that the programs add to your messages.
+;; Files are searched here, with ripgrep or grep.  Providers do the rest, see
+;; :search in `lifestream-defprovider'.
 
 ;;; Code:
 
 (require 'lifestream-view)
-(require 'lifestream-agent-logs)
-(require 'lifestream-terminal)
 
 (defcustom lifestream-search-matches 3
-  "How many matching messages to show for each session."
+  "How many matches to show for each document."
+  :group 'lifestream
+  :type 'natnum)
+
+(defcustom lifestream-search-max-file-size (* 5 1024 1024)
+  "Do not search in files with more bytes than this."
   :group 'lifestream
   :type 'natnum)
 
@@ -42,255 +46,344 @@
   "Face for the words that were searched for."
   :group 'lifestream)
 
-(defconst lifestream-search--injected
-  (rx bos (* space)
-      (or "# AGENTS.md"
-          (seq "<" (or "system-reminder" "task-notification" "command-"
-                       "local-command-" "bash-" "environment_context"
-                       "user_instructions" "subagent_notification"
-                       "turn_aborted" "recommended_plugins"
-                       "codex_internal_context" "skill"))))
-  "Regexp for the start of text in user messages that the user did not write.")
-
 (defvar lifestream-search--history nil)
 
 (defvar-local lifestream-search--query nil "What was searched for.")
-(defvar-local lifestream-search--directory nil
-  "Search only the sessions in this directory, if non-nil.")
-(defvar-local lifestream-search--process nil "The running search, or nil.")
+(defvar-local lifestream-search--processes nil "The running processes.")
+(defvar-local lifestream-search--found nil
+  "Hash table from keys to (DOC . MATCHES).")
+(defvar-local lifestream-search--errors nil "Messages of failed programs.")
 
-;;;; Reading logs
+;;;; Queries
 
-(defun lifestream-search--words (query)
-  "Split QUERY into words; text in double quotes is one word."
-  (or (condition-case nil
-          (remove "" (split-string-and-unquote query))
-        (error (user-error "Missing quotation mark")))
-      (user-error "Nothing to search for")))
+(defun lifestream-search--parse-query (query)
+  "Return (WORDS . FILTER) for QUERY.
+FILTER are the terms that are not just text; see `lifestream-filter'."
+  (let (words filter)
+    (pcase-dolist (`(,negated ,key ,value ,string)
+                   (lifestream--filter-terms query))
+      (if (or negated key) (push string filter) (push value words)))
+    (unless words (user-error "Give some words to search for"))
+    (cons (nreverse words) (string-join (nreverse filter) " "))))
 
-(defun lifestream-search--regexp (words)
-  "Return an extended regexp for lines of a log that may match WORDS.
-It looks for the longest word only, in a message of the user or agent."
-  (let* ((word (car (sort (copy-sequence words)
-                          (lambda (a b) (> (length a) (length b))))))
-         ;; As it is written inside of a JSON string.
-         (json (substring (decode-coding-string (json-serialize word) 'utf-8)
-                          1 -1)))
-    (concat "\"role\": ?\"(user|assistant)\".*"
-            (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&" json))))
+(defun lifestream-search--predicate (filter)
+  "Return a function that tells if a document matches FILTER and the stream."
+  (let ((new (car (lifestream--parse-filter filter)))
+        (stream (car (lifestream--parse-filter lifestream--filter))))
+    (lambda (doc) (and (funcall new doc) (funcall stream doc)))))
 
-(defun lifestream-search--command (regexp files)
-  "Return the command to print the lines of FILES that match REGEXP.
-Each line comes after the file name and a null character."
-  (append (cond ((executable-find "rg")
-                 '("rg" "--no-config" "--no-heading" "--no-line-number"
-                   "--color=never" "--with-filename" "--null" "--text"
-                   "--ignore-case"))
-                ((executable-find "grep")
-                 '("grep" "-E" "-i" "-a" "-H" "--null" "--color=never"))
-                (t (user-error "This needs ripgrep or grep")))
-          (list "-e" regexp "--")
-          files))
+;;;; Programs
 
-(defun lifestream-search--message (entry)
-  "Return (ROLE . TEXT) of the log ENTRY, an alist, or nil.
-The programs use about the same format for messages."
-  (let-alist entry
-    (let* ((message (pcase .type
-                      ((or "user" "assistant" "message") .message)
-                      ("response_item" .payload)))
-           (role (alist-get 'role message))
-           (content (alist-get 'content message)))
-      (when (and (member role '("user" "assistant"))
-                 (not (eq t .isMeta)))
-        (let ((texts (cl-remove-if-not
-                      #'stringp
-                      (if (stringp content) (list content)
-                        (mapcar (lambda (part)
-                                  (and (member (alist-get 'type part)
-                                               '("text" "input_text" "output_text"))
-                                       (alist-get 'text part)))
-                                content)))))
-          (when (equal role "user")
-            (setq texts (cl-remove-if
-                         (lambda (text)
-                           (string-match-p lifestream-search--injected text))
-                         texts)))
-          (and texts (cons role (string-join texts "\n"))))))))
+(defun lifestream-search-grep (patterns files &rest options)
+  "Return a command to print the lines of FILES that match one of PATTERNS.
+Before each line is the file name and a null character; read them with
+`lifestream-search-next-line'.  Case does not matter.  OPTIONS can be:
 
-(defun lifestream-search--parse (words)
-  "Return the matches of WORDS in the output in the current buffer.
-The value is a hash table from logs to lists of (ROLE . TEXT), last first."
-  (let ((matches (make-hash-table :test #'equal))
+  `regexp'  PATTERNS are extended regexps, not plain text
+  `lines'   print line numbers and a colon before lines, and cut long ones
+  `text'    search in files that look like binary ones, too"
+  (let ((regexp (memq 'regexp options))
+        (lines (memq 'lines options))
+        (text (memq 'text options)))
+    (append
+     (cond ((executable-find "rg")
+            `("rg" "--no-config" "--no-heading" "--color=never"
+              "--with-filename" "--null" "--ignore-case"
+              ,@(unless regexp '("--fixed-strings"))
+              ,@(if lines '("--line-number" "--max-columns=2000"
+                            "--max-columns-preview")
+                  '("--no-line-number"))
+              ,@(and text '("--text"))))
+           ((executable-find "grep")
+            `("grep" "-i" "-H" "--null" "--color=never"
+              ,(if regexp "-E" "-F")
+              ,@(and lines '("-n"))
+              ,(if text "-a" "-I")))
+           (t (user-error "This needs ripgrep or grep")))
+     (mapcan (lambda (pattern) (list "-e" pattern)) patterns)
+     (list "--")
+     files)))
+
+(defun lifestream-search-next-line ()
+  "Move to the next line printed by the command of `lifestream-search-grep'.
+Return the file name, and leave point after it; return nil at the end.
+Call this first at the beginning of the buffer."
+  (unless (bobp) (forward-line 1))
+  (let (file)
+    (while (and (not file) (not (eobp)))
+      (let ((start (point)))
+        (if (search-forward "\0" (line-end-position) t)
+            (setq file (buffer-substring-no-properties start (1- (point))))
+          (forward-line 1))))
+    file))
+
+;;;; Files
+
+(defun lifestream-search--file-p (doc)
+  "Return non-nil if DOC is a file that can be searched."
+  (let ((file (lifestream-doc-file doc))
+        (key (lifestream-doc-key doc)))
+    (and (or (equal key file)
+             (when-let* ((provider (car (lifestream--parse-key key))))
+               (lifestream-provider-locate provider)))
+         (not (file-remote-p file))
+         (file-regular-p file)
+         (file-readable-p file)
+         (<= (file-attribute-size (file-attributes file))
+             lifestream-search-max-file-size))))
+
+(defun lifestream-search--files (docs words)
+  "Return jobs that search those of DOCS that are files for WORDS.
+All of WORDS must be in the file, but not in the same line."
+  (when-let* ((docs (cl-remove-if-not #'lifestream-search--file-p docs)))
+    (list (cons (lifestream-search-grep
+                 words (mapcar #'lifestream-doc-file docs) 'lines)
+                (lambda () (lifestream-search--found-files docs words))))))
+
+(defun lifestream-search--found-files (docs words)
+  "Return those of DOCS with all WORDS in the output in the current buffer."
+  (let ((lines (make-hash-table :test #'equal))
         (case-fold-search t)
         (regexps (mapcar #'regexp-quote words)))
-    (goto-char (point-min))
-    (while (not (eobp))
-      (let ((end (line-end-position)))
-        (when-let* ((null (search-forward "\0" end t))
-                    (log (buffer-substring-no-properties
-                          (line-beginning-position) (1- null)))
-                    (entry (ignore-errors
-                             (json-parse-buffer :object-type 'alist
-                                                :array-type 'list
-                                                :null-object nil
-                                                :false-object nil)))
-                    (message (lifestream-search--message entry))
-                    ((cl-every (lambda (regexp)
-                                 (string-match-p regexp (cdr message)))
-                               regexps)))
-          (push message (gethash log matches)))
-        (goto-char end)
-        (forward-line 1)))
-    matches))
+    (while-let ((file (lifestream-search-next-line)))
+      (when (looking-at "\\([0-9]+\\):\\(.*\\)")
+        (let* ((number (match-string-no-properties 1))
+               (text (match-string-no-properties 2))
+               (here (cl-remove-if-not (lambda (regexp)
+                                         (string-match-p regexp text))
+                                       regexps)))
+          (push (list here number text) (gethash file lines)))))
+    (cl-loop
+     for doc in docs
+     for found = (nreverse (gethash (lifestream-doc-file doc) lines))
+     when (and found
+               (cl-every (lambda (regexp)
+                           (cl-some (lambda (line) (member regexp (car line)))
+                                    found))
+                         regexps))
+     collect (cons doc
+                   ;; Best lines first; the sort is stable.
+                   (mapcar (pcase-lambda (`(,_ ,number ,text))
+                             (cons number text))
+                           (sort found (lambda (a b)
+                                         (> (length (car a))
+                                            (length (car b))))))))))
 
-;;;; Showing the results
+;;;; Results
+
+(defun lifestream-search--key (doc)
+  "Return a string that identifies DOC."
+  (let ((key (lifestream-doc-key doc)))
+    (if (consp key)
+        (format "%s:%s" (lifestream-provider-name (car key)) (cdr key))
+      key)))
+
+(defun lifestream-search--add (doc matches)
+  "Add DOC with MATCHES to what was found."
+  (let* ((key (lifestream-search--key doc))
+         (old (gethash key lifestream-search--found)))
+    (puthash key (cons (or (car old) doc) (append (cdr old) matches))
+             lifestream-search--found)))
 
 (defun lifestream-search--snippet (text words)
   "Return the part of TEXT around the first of WORDS, on one line."
   (let* ((case-fold-search t)
-         (start (string-match (regexp-quote (car words)) text))
-         (from (max 0 (- start 40)))
-         (snippet (concat (if (> from 0) "…" "")
-                          (string-trim
-                           (replace-regexp-in-string
-                            "[ \t\n]+" " "
-                            ;; Start with a whole word, if there are spaces.
-                            (if (and (> from 0)
-                                     (string-match "[ \t\n]" text from)
-                                     (< (match-end 0) start))
-                                (substring text (match-end 0)
-                                           (min (length text) (+ start 160)))
-                              (substring text from
-                                         (min (length text) (+ start 160)))))))))
-    (dolist (word words)
-      (let ((position 0))
-        (while (string-match (regexp-quote word) snippet position)
-          (setq position (match-end 0))
-          (put-text-property (match-beginning 0) position
-                             'face 'lifestream-search-match snippet))))
-    (truncate-string-to-width snippet 110 nil nil t)))
+         (regexp (regexp-opt words))
+         (start (or (string-match regexp text) 0))
+         (end (min (length text) (+ start 160)))
+         (from (max 0 (- start 40))))
+    ;; Start with a whole word, if there are spaces.
+    (when (and (> from 0)
+               (string-match "[ \t\n]" text from)
+               (< (match-end 0) start))
+      (setq from (match-end 0)))
+    (let ((snippet (concat (if (> from 0) "…" "")
+                           (string-trim (replace-regexp-in-string
+                                         "[ \t\n\r]+" " "
+                                         (substring text from end)))))
+          (position 0))
+      (while (string-match regexp snippet position)
+        (setq position (match-end 0))
+        (put-text-property (match-beginning 0) position
+                           'face 'lifestream-search-match snippet))
+      (truncate-string-to-width snippet 110 nil nil t))))
 
-(defun lifestream-search--document (session)
-  "Return SESSION as a `lifestream-doc'."
-  (let* ((provider (lifestream--provider 'terminal))
-         (subject (lifestream--subject
-                   provider (lifestream-terminal-session-document session)))
-         (key (plist-get subject :key)))
-    (lifestream--make-doc
-     :id (caar (sqlite-select (lifestream--db)
-                              "SELECT id FROM documents WHERE key = ?"
-                              (list key)))
-     :key key
-     :kind (plist-get subject :kind)
-     :file (plist-get subject :file)
-     :title (plist-get subject :title)
-     :time (lifestream-agent-session-end session))))
-
-(defun lifestream-search--insert (sessions matches words)
-  "Insert those of SESSIONS that have MATCHES of WORDS."
-  (let (day (found 0))
-    (dolist (session sessions)
-      (when-let* ((messages (gethash (lifestream-agent-session-log session)
-                                     matches)))
-        (let* ((doc (lifestream-search--document session))
-               (heading (lifestream--day-heading doc))
-               (start (point)))
-          (cl-incf found)
-          (unless (equal heading day)
-            (insert "\n" (propertize heading 'face 'lifestream-day) "\n")
-            (setq day heading start (point)))
-          (setf (lifestream-doc-count doc) (length messages))
-          (lifestream--insert-document doc)
-          (dolist (message (take lifestream-search-matches messages))
-            (insert "           "
-                    (propertize (if (equal (car message) "user") "you    " "agent  ")
-                                'face 'lifestream-detail)
-                    (lifestream-search--snippet (cdr message) words)
-                    "\n"))
-          (put-text-property start (point) 'lifestream-document doc))))
-    (when (= found 0)
+(defun lifestream-search--insert (words)
+  "Insert what was found for WORDS, latest first."
+  (let* ((all (sort (hash-table-values lifestream-search--found)
+                    (lambda (a b) (> (lifestream-doc-time (car a))
+                                     (lifestream-doc-time (car b))))))
+         (more (- (length all) lifestream-page-size))
+         day)
+    (pcase-dolist (`(,found . ,matches) (take lifestream-page-size all))
+      (let* ((doc (lifestream--copy-doc found))
+             (heading (lifestream--day-heading doc))
+             start)
+        (unless (equal heading day)
+          (insert "\n" (propertize heading 'face 'lifestream-day) "\n")
+          (setq day heading))
+        (setq start (point))
+        (setf (lifestream-doc-count doc) (max 1 (length matches)))
+        (lifestream--insert-document doc)
+        (pcase-dolist (`(,label . ,text) (take lifestream-search-matches matches))
+          (let ((line (point)))
+            (insert "         " (propertize (string-pad label 5 nil t)
+                                            'face 'lifestream-detail)
+                    "  " (lifestream-search--snippet text words) "\n")
+            (when (string-match-p "\\`[0-9]+\\'" label)
+              (put-text-property line (point) 'lifestream-search-line
+                                 (string-to-number label)))))
+        (put-text-property start (point) 'lifestream-document doc)))
+    (when (null all)
       (insert "\nNothing found.\n"))
-    found))
+    (when (> more 0)
+      (insert (format "\n%d older documents are not shown; search for more words.\n"
+                      more)))
+    (dolist (message lifestream-search--errors)
+      (insert "\n" (propertize message 'face 'warning) "\n"))))
 
-(defun lifestream-search--finish (process sessions words)
-  "Show what PROCESS found in SESSIONS for WORDS."
-  (let ((output (process-buffer process))
-        (buffer (process-get process 'lifestream-buffer)))
-    (unwind-protect
-        (when (and (buffer-live-p buffer)
-                   (eq process (buffer-local-value 'lifestream-search--process
-                                                   buffer)))
-          (with-current-buffer buffer
-            (setq lifestream-search--process nil)
-            (let ((inhibit-read-only t)
-                  (matches (with-current-buffer output
-                             (lifestream-search--parse words))))
-              (erase-buffer)
-              ;; 1 means that nothing was found.
-              (if (and (> (process-exit-status process) 1)
-                       (hash-table-empty-p matches))
-                  (insert "\nThe search failed: "
-                          (with-current-buffer output
-                            (string-trim (buffer-string)))
-                          "\n")
-                (lifestream-search--insert sessions matches words))
-              (goto-char (point-min))
-              (when-let* ((match (text-property-search-forward
-                                  'lifestream-document)))
-                (goto-char (prop-match-beginning match))
-                (dolist (window (get-buffer-window-list nil nil t))
-                  (set-window-point window (point)))))))
-      (kill-buffer output))))
+(defun lifestream-search--show (words)
+  "Show what was found for WORDS, and move to the first document."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (lifestream-search--insert words)
+    (goto-char (point-min))
+    (when-let* ((match (text-property-search-forward 'lifestream-document)))
+      (goto-char (prop-match-beginning match)))
+    (dolist (window (get-buffer-window-list nil nil t))
+      (set-window-point window (point)))))
+
+;;;; Searching
 
 (defun lifestream-search--stop ()
   "Stop the search of the current buffer."
-  (when (process-live-p lifestream-search--process)
-    (delete-process lifestream-search--process))
-  (setq lifestream-search--process nil))
+  (let ((processes lifestream-search--processes))
+    (setq lifestream-search--processes nil)
+    (mapc #'delete-process processes)))
+
+(defun lifestream-search--jobs (docs words)
+  "Return elements (COMMAND PARSE PROVIDER) to search for WORDS.
+DOCS are all documents of the stream; PROVIDER is nil for files."
+  (append
+   (mapcar (lambda (job) (list (car job) (cdr job) nil))
+           (lifestream-search--files docs words))
+   (cl-loop
+    for provider in lifestream--providers
+    for function = (lifestream-provider-search provider)
+    when (and function (lifestream--provider-enabled-p provider))
+    append (condition-case err
+               (mapcar (lambda (job) (list (car job) (cdr job) provider))
+                       (funcall function words lifestream--directory))
+             (error (push (format "%s: %s" (lifestream-provider-name provider)
+                                  (error-message-string err))
+                          lifestream-search--errors)
+                    nil)))))
+
+(defun lifestream-search--start (job words predicate)
+  "Start JOB, one of those that `lifestream-search--jobs' returned.
+WORDS and PREDICATE are for `lifestream-search--finish'."
+  (let* ((default-directory (expand-file-name "~/"))
+         (buffer (current-buffer))
+         (process
+          (make-process
+           :name "lifestream-search"
+           :buffer (generate-new-buffer " *lifestream search*" t)
+           :stderr nil
+           :command (car job)
+           :coding '(utf-8-unix . utf-8-unix)
+           :connection-type 'pipe
+           :noquery t
+           :sentinel (lambda (process _event)
+                       (unless (process-live-p process)
+                         (lifestream-search--finish
+                          process buffer job words predicate))))))
+    (push process lifestream-search--processes)))
+
+(defun lifestream-search--finish (process buffer job words predicate)
+  "Add what PROCESS found to BUFFER, and show all if it was the last one.
+JOB is what it ran; only documents that match PREDICATE are added.  WORDS
+were searched for."
+  (let ((output (process-buffer process)))
+    (unwind-protect
+        (when (and (buffer-live-p buffer)
+                   (memq process (buffer-local-value
+                                  'lifestream-search--processes buffer)))
+          (with-current-buffer buffer
+            (pcase-let ((`(,command ,parse ,provider) job))
+              (condition-case err
+                  (let ((found (with-current-buffer output
+                                 (goto-char (point-min))
+                                 (funcall parse))))
+                    ;; 1 means that nothing was found.
+                    (when (and (null found) (> (process-exit-status process) 1))
+                      (error "%s" (with-current-buffer output
+                                    (truncate-string-to-width
+                                     (string-trim (buffer-string)) 200))))
+                    (pcase-dolist (`(,document . ,matches) found)
+                      (let ((doc (if provider
+                                     (lifestream--live-doc provider document)
+                                   document)))
+                        (when (and (funcall predicate doc)
+                                   (not (lifestream--excluded-p
+                                         (lifestream-doc-file doc))))
+                          (lifestream-search--add doc matches)))))
+                (error (push (format "%s: %s" (car command)
+                                     (error-message-string err))
+                             lifestream-search--errors))))
+            (setq lifestream-search--processes
+                  (delq process lifestream-search--processes))
+            (unless lifestream-search--processes
+              (lifestream-search--show words))))
+      (kill-buffer output))))
 
 (defun lifestream-search--run (&rest _)
   "Search again, for what the current buffer shows."
   (lifestream-search--stop)
-  (let* ((words (lifestream-search--words lifestream-search--query))
-         (sessions
-          (sort (cl-loop
-                 for (program) in lifestream-agent-logs
-                 append (cl-remove-if-not
-                         (lambda (session)
-                           (let ((dir (lifestream-agent-session-directory session)))
-                             (and (or (not lifestream-search--directory)
-                                      (string-prefix-p
-                                       lifestream-search--directory dir))
-                                  (not (lifestream--excluded-p dir)))))
-                         (lifestream-agent-logs-sessions program)))
-                (lambda (a b) (> (lifestream-agent-session-end a)
-                                 (lifestream-agent-session-end b)))))
-         (inhibit-read-only t))
+  (lifestream--flush-quietly)
+  (pcase-let* ((`(,words . ,filter)
+                (lifestream-search--parse-query lifestream-search--query))
+               (predicate (lifestream-search--predicate filter))
+               (case-fold-search t)
+               (regexps (mapcar #'regexp-quote words))
+               (inhibit-read-only t))
+    (setq lifestream-search--found (make-hash-table :test #'equal)
+          lifestream-search--errors nil)
     (erase-buffer)
-    (if (null sessions)
-        (insert "\nThere are no sessions here.\n")
-      (insert "\nSearching " (number-to-string (length sessions)) " sessions…\n")
-      (let ((default-directory (expand-file-name "~/"))
-            (output (generate-new-buffer " *lifestream search*" t)))
-        (setq lifestream-search--process
-              (make-process
-               :name "lifestream-search"
-               :buffer output
-               :command (lifestream-search--command
-                         (lifestream-search--regexp words)
-                         (mapcar #'lifestream-agent-session-log sessions))
-               :coding '(utf-8-unix . utf-8-unix)
-               :connection-type 'pipe
-               :noquery t
-               :sentinel (lambda (process _event)
-                           (unless (process-live-p process)
-                             (lifestream-search--finish process sessions words)))))
-        (process-put lifestream-search--process
-                     'lifestream-buffer (current-buffer))))))
+    (insert "\nSearching…\n")
+    (let ((docs (cl-remove-if-not predicate (lifestream--candidates nil nil))))
+      (dolist (doc docs)
+        (when (cl-every (lambda (regexp)
+                          (string-match-p regexp (lifestream-doc-title doc)))
+                        regexps)
+          (lifestream-search--add doc nil)))
+      (dolist (job (lifestream-search--jobs docs words))
+        (lifestream-search--start job words predicate)))
+    (unless lifestream-search--processes
+      (lifestream-search--show words))))
+
+;;;; Commands
+
+(defun lifestream-search--open (display)
+  "Open the document at point with DISPLAY, at the line that was found."
+  (let ((line (get-text-property (point) 'lifestream-search-line)))
+    (lifestream--open (lifestream--document-at-point) display)
+    (when (and line buffer-file-name)
+      (widen)
+      (goto-char (point-min))
+      (forward-line (1- line)))))
+
+(defun lifestream-search-open ()
+  "Open the document at point, at the line that was found."
+  (interactive nil lifestream-search-mode)
+  (lifestream-search--open #'pop-to-buffer-same-window))
+
+(defun lifestream-search-open-other-window ()
+  "Open the document at point in another window, at the line found."
+  (interactive nil lifestream-search-mode)
+  (lifestream-search--open #'switch-to-buffer-other-window))
 
 (defun lifestream-search--move (count)
-  "Move to the COUNTth session from here."
+  "Move to the COUNTth document from here."
   (let ((step (if (< count 0) -1 1)))
     (dotimes (_ (abs count))
       (let ((start (point))
@@ -303,7 +396,7 @@ The value is a hash table from logs to lists of (ROLE . TEXT), last first."
                     (not (and (bobp) (< step 0)))))
         (if (or (null (get-text-property (point) 'lifestream-document))
                 (eq doc (get-text-property (point) 'lifestream-document)))
-            (progn (goto-char start) (user-error "No more sessions"))
+            (progn (goto-char start) (user-error "No more documents"))
           ;; To its first line.
           (let ((new (get-text-property (point) 'lifestream-document)))
             (while (and (not (bobp))
@@ -312,69 +405,83 @@ The value is a hash table from logs to lists of (ROLE . TEXT), last first."
               (forward-line -1))))))))
 
 (defun lifestream-search-next (count)
-  "Move to the next session, or COUNT sessions."
+  "Move to the next document, or COUNT documents."
   (interactive "p" lifestream-search-mode)
   (lifestream-search--move count))
 
 (defun lifestream-search-previous (count)
-  "Move to the previous session, or COUNT sessions."
+  "Move to the previous document, or COUNT documents."
   (interactive "p" lifestream-search-mode)
   (lifestream-search--move (- count)))
 
 (defvar-keymap lifestream-search-mode-map
   :parent special-mode-map
-  "RET" #'lifestream-open
-  "o"   #'lifestream-open-other-window
+  "RET" #'lifestream-search-open
+  "o"   #'lifestream-search-open-other-window
   "n"   #'lifestream-search-next
   "p"   #'lifestream-search-previous
-  "G"   #'lifestream-search-sessions)
+  "G"   #'lifestream-search)
 
 (define-derived-mode lifestream-search-mode special-mode "Lifestream-Search"
-  "Major mode for sessions found by `lifestream-search-sessions'.
+  "Major mode for documents found by `lifestream-search'.
 
 \\{lifestream-search-mode-map}"
   :interactive nil
   (setq truncate-lines t
-        header-line-format
-        '(:eval (concat " Sessions · "
-                        (if lifestream-search--directory
-                            (concat (abbreviate-file-name
-                                     lifestream-search--directory)
-                                    " · ")
-                          "")
-                        (propertize (string-replace
-                                     "%" "%%" (or lifestream-search--query ""))
-                                    'face 'lifestream-day))))
+        lifestream--visits t
+        header-line-format '(:eval (lifestream-search--header-line)))
   (setq-local revert-buffer-function #'lifestream-search--run)
   (add-hook 'kill-buffer-hook #'lifestream-search--stop nil t))
 
-;;;###autoload
-(defun lifestream-search-sessions (query &optional directory)
-  "Find the sessions of coding agents in which QUERY was said.
-QUERY is words that must all be in the same message, by you or the agent,
-in any order; put several in double quotes to find them together.  Case
-does not matter.
+(defun lifestream-search--header-line ()
+  "Return the header line."
+  (concat " Search · "
+          (string-replace
+           "%" "%%"
+           (concat (if lifestream--directory
+                       (concat (abbreviate-file-name lifestream--directory) " · ")
+                     "")
+                   (if (string-blank-p lifestream--filter) ""
+                     (concat lifestream--filter " · "))
+                   (propertize (or lifestream-search--query "")
+                               'face 'lifestream-day)))))
 
-DIRECTORY, if non-nil, limits the search to sessions there.  In a stream
-of a project, this is the project; with a prefix argument, search all."
+;;;###autoload
+(defun lifestream-search (query &optional directory filter)
+  "Find the documents of your stream that contain the words in QUERY.
+This searches in files that you have used, in the messages of commits, in
+what was said in sessions of coding agents, and in the titles of all
+documents.  All words must be in the document, for agents in the same
+message.  Double quotes keep words together.  Case does not matter.
+
+QUERY can also have the terms of `lifestream-filter' that are not just
+text, for example \"sqlite kind:commit,agent since:1m\".
+
+DIRECTORY and FILTER limit the search, if non-nil.  In a stream they are
+those of the stream; with a prefix argument, search everything."
   (interactive
-   (let ((directory (and (not current-prefix-arg)
-                         (cond ((derived-mode-p 'lifestream-view-mode)
-                                lifestream--directory)
-                               ((derived-mode-p 'lifestream-search-mode)
-                                lifestream-search--directory)))))
-     (list (read-string (if directory
-                            (format "Search sessions in %s: "
-                                    (abbreviate-file-name directory))
-                          "Search sessions: ")
+   (let* ((here (and (not current-prefix-arg)
+                     (derived-mode-p 'lifestream-view-mode
+                                     'lifestream-search-mode)))
+          (directory (and here lifestream--directory))
+          (filter (and here (not (string-blank-p lifestream--filter))
+                       lifestream--filter))
+          (place (string-join
+                  (delq nil (list (and directory (abbreviate-file-name directory))
+                                  filter))
+                  ", ")))
+     (list (read-string (if (string-empty-p place) "Search: "
+                          (format "Search in %s: " place))
                         nil 'lifestream-search--history)
-           directory)))
-  (lifestream-search--words query)      ; Signal errors now.
+           directory filter)))
+  ;; Signal errors now.
+  (lifestream--parse-filter (cdr (lifestream-search--parse-query query)))
   (pop-to-buffer-same-window (get-buffer-create "*lifestream: search*"))
   (unless (derived-mode-p 'lifestream-search-mode)
     (lifestream-search-mode))
   (setq lifestream-search--query query
-        lifestream-search--directory directory)
+        lifestream--directory directory
+        lifestream--filter (or filter ""))
   (lifestream-search--run))
 
 (provide 'lifestream-search)

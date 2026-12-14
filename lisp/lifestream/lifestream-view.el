@@ -84,6 +84,20 @@ They are of type `lifestream-doc'."
 (defvar-local lifestream--filter ""
   "Filter of the stream; see `lifestream-filter'.")
 
+(defun lifestream--live-doc (provider document)
+  "Return DOCUMENT, a plist that PROVIDER listed, as a `lifestream-doc'."
+  (let ((subject (lifestream--subject provider document)))
+    (lifestream--make-doc
+     :key (if (plist-get document :recorded)
+              (plist-get subject :key)
+            (cons provider (plist-get document :id)))
+     :kind (plist-get subject :kind)
+     :file (plist-get subject :file)
+     :title (plist-get subject :title)
+     :time (plist-get document :time)
+     :all-day (plist-get document :all-day)
+     :overdue (plist-get document :overdue))))
+
 (defun lifestream--list-live (accessor &rest args)
   "Return the documents that providers list when called with ARGS.
 ACCESSOR returns the function of a provider to call."
@@ -93,17 +107,7 @@ ACCESSOR returns the function of a provider to call."
    when (and function (lifestream--provider-enabled-p provider))
    append (condition-case err
               (mapcar (lambda (document)
-                        (let ((subject (lifestream--subject provider document)))
-                          (lifestream--make-doc
-                           :key (if (plist-get document :recorded)
-                                    (plist-get subject :key)
-                                  (cons provider (plist-get document :id)))
-                           :kind (plist-get subject :kind)
-                           :file (plist-get subject :file)
-                           :title (plist-get subject :title)
-                           :time (plist-get document :time)
-                           :all-day (plist-get document :all-day)
-                           :overdue (plist-get document :overdue))))
+                        (lifestream--live-doc provider document))
                       (apply function args))
             (error (message "Lifestream: %s: %s"
                             (lifestream-provider-name provider)
@@ -546,7 +550,7 @@ If RESET is non-nil, move to the present instead."
   "-"   #'lifestream-around-less
   "h"   #'lifestream-history
   "S"   #'lifestream-summarize
-  "G"   #'lifestream-search-sessions
+  "G"   #'lifestream-search
   "v"   #'lifestream-toggle-visits
   "z"   #'lifestream-snooze
   "D"   #'lifestream-forget

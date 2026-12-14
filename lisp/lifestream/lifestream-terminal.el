@@ -140,7 +140,18 @@ NAME is its title; both may be nil."
   (let ((document (lifestream-agent-document program session name)))
     (plist-put document :id (concat program ":" (plist-get document :id)))))
 
-(defun lifestream-terminal-session-document (session)
+(defun lifestream-terminal--elsewhere ()
+  "Return a hash table with the IDs of sessions that belong to agent-shell.
+It runs the same agents, with the same sessions."
+  (let ((ids (make-hash-table :test #'equal)))
+    (pcase-dolist (`(,key) (sqlite-select
+                            (lifestream--db)
+                            "SELECT key FROM documents
+                             WHERE key LIKE 'agent-shell:%'"))
+      (puthash (string-remove-prefix "agent-shell:" key) t ids))
+    ids))
+
+(defun lifestream-terminal--session-document (session)
   "Describe SESSION, a `lifestream-agent-session'."
   (let* ((directory (lifestream-agent-session-directory session))
          ;; If it is gone, do not look for its project.
@@ -156,13 +167,7 @@ NAME is its title; both may be nil."
 
 (defun lifestream-terminal--past (end limit directory)
   "Return the last LIMIT agent sessions before END, in DIRECTORY if non-nil."
-  (let ((elsewhere (make-hash-table :test #'equal)) sessions)
-    ;; These run the same agents, with the same sessions.
-    (pcase-dolist (`(,key) (sqlite-select
-                            (lifestream--db)
-                            "SELECT key FROM documents
-                             WHERE key LIKE 'agent-shell:%'"))
-      (puthash (string-remove-prefix "agent-shell:" key) t elsewhere))
+  (let ((elsewhere (lifestream-terminal--elsewhere)) sessions)
     (pcase-dolist (`(,program . ,_) lifestream-agent-logs)
       (dolist (session (lifestream-agent-logs-sessions program))
         (when (and (<= (lifestream-agent-session-start session) end)
@@ -178,8 +183,16 @@ NAME is its title; both may be nil."
                 sessions))))
     (mapcar (pcase-lambda (`(,time . ,session))
               (append (list :time time :recorded t)
-                      (lifestream-terminal-session-document session)))
+                      (lifestream-terminal--session-document session)))
             (take limit (sort sessions (lambda (a b) (> (car a) (car b))))))))
+
+(defun lifestream-terminal--search (words directory)
+  "Return jobs that search the agent sessions in DIRECTORY for WORDS."
+  (lifestream-agent-logs-search
+   words directory
+   (lambda (session)
+     (append (list :time (lifestream-agent-session-end session) :recorded t)
+             (lifestream-terminal--session-document session)))))
 
 (defun lifestream-terminal--input ()
   "Describe the terminal in the current buffer if RET was pressed.
@@ -226,6 +239,7 @@ sessions can be resumed, also type the command to do so."
   :events '((pre-command-hook "input" lifestream-terminal--input))
   :describe-buffer #'lifestream-terminal--describe
   :past #'lifestream-terminal--past
+  :search #'lifestream-terminal--search
   :open #'lifestream-terminal--open)
 
 (provide 'lifestream-terminal)

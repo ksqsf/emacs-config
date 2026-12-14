@@ -59,7 +59,7 @@
 ;; In the stream, `/' narrows it; see `lifestream-filter'.  A narrowed stream
 ;; can be saved, as a bookmark.  `a' shows what else was going on around the
 ;; time of a document, `h' its history, and `S' summarizes the stream.  `G'
-;; searches what was said in the sessions of coding agents.
+;; searches in the contents of files, commits and agent sessions.
 ;;
 ;; This file records, and defines what providers need; lifestream-view.el
 ;; has the commands to look at the stream.
@@ -190,7 +190,7 @@ a name, show the start of the session ID instead."
                (:copier nil))
   "A source of documents.  See `lifestream-defprovider'."
   name kind glyph describe-buffer describe-file events past future open locate link
-  snooze enable disable timer)
+  snooze search enable disable timer)
 
 (defvar lifestream--providers nil
   "List of all defined providers, enabled or not.")
@@ -237,6 +237,7 @@ only reported as messages.
   :link             function called with the :id and :file of a document,
                     returning the target of an Org link to it, or nil
   :snooze           function for `lifestream-snooze', see below
+  :search           function for `lifestream-search', see below
   :enable, :disable functions without arguments, for anything else
 
 While the provider is on, each FUNCTION in :events runs on HOOK, with the
@@ -273,6 +274,15 @@ is to come back, and whether only the day matters.  It returns t if
 the :future function will show the document then, nil if it did nothing,
 so that Lifestream stores a reminder, or `remind' if it set the date, but a
 reminder is needed as well.
+
+The :search function is for documents with contents other than a file.
+It is called with a list of words and a directory or nil, as for :past,
+and returns a list of elements (COMMAND . PARSE).  COMMAND is a list of a
+program and its arguments, to be run in the background; see also
+`lifestream-search-grep'.  Then PARSE is called without arguments in a
+buffer with the output.  It returns a list of elements
+\(DOCUMENT . MATCHES), where DOCUMENT is as for :past, and MATCHES are
+conses of a short label and the text that matched; there may be none.
 
 For example, this records the pages you read in EWW:
 
@@ -827,7 +837,7 @@ stop recording for a while."
 ;; autoload for this file must not lead to another one.
 
 (autoload 'lifestream--show "lifestream-view")
-(autoload 'lifestream-search-sessions "lifestream-search" nil t)
+(autoload 'lifestream-search "lifestream-search" nil t)
 
 (declare-function bookmark-get-handler "bookmark" (bookmark-name-or-record))
 (declare-function bookmark-maybe-load-default-file "bookmark" ())
