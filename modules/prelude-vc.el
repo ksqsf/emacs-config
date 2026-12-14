@@ -200,6 +200,13 @@ Emacs shows `display' properties where hidden text starts."
   (advice-add 'magit-insert-status-headers :around #'+magit-dim-labels))
 (add-hook 'enable-theme-functions #'+magit-set-faces)
 
+;; `;' writes a note on a diff, `M-;' lists them, `C-c ;' sends all to a coding agent.
+;; It works in Magit, which loads `diff-mode', and in the diffs of VC.
+(use-package diff-notes
+  :ensure nil
+  :after diff-mode
+  :config (diff-notes-mode 1))
+
 (use-package forge
   :after magit
   :config
