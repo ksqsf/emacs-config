@@ -40,10 +40,6 @@
 (use-package carbon-now-sh
   :commands (carbon-now-sh))
 
-;; elfeed
-(use-package elfeed
-  :commands (elfeed))
-
 ;; speed-type
 (use-package speed-type
   :commands (speed-type-text speed-type-buffer))
@@ -208,13 +204,6 @@
   :bind ( :map beancount-mode-map
           ("C-c C-n" . outline-next-visible-heading)
           ("C-c C-p" . outline-previous-visible-heading)))
-
-;; elfeed
-(use-package elfeed)
-(use-package elfeed-summarize
-  :after elfeed
-  :config
-  (setq elfeed-summarize-llm-provider +llm-small-model))
 
 ;; emms
 (use-package emms
