@@ -361,6 +361,14 @@
           (should (equal (funcall titles)
                          '("claude · Mine \"1\"" "codex · 新" "pi · Pi name"))))
         (should (equal "/gone/away/" (nth 3 (nth 2 (lifestream--past)))))
+        ;; None of them is stored, but they can be summarized.
+        (save-window-excursion
+          (let ((kill-ring nil) (interprogram-cut-function nil) (inhibit-message t))
+            (lifestream)
+            (lifestream-summarize)
+            (should (string-search "3 documents" (buffer-string)))
+            (lifestream-summary-copy)
+            (should (string-search "3 documents" (car kill-ring)))))
         ;; In the past, the others were not there yet.
         (let ((lifestream--as-of (- (float-time) 8500)))
           (should (equal (funcall shown) `((,claude 1)))))

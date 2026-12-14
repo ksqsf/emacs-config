@@ -117,7 +117,9 @@ events.  Those with most days, then most activity, come first."
 (defun lifestream-summary--identity (event)
   "Return a value that identifies the document of EVENT."
   (let ((doc (car event)))
-    (or (lifestream-doc-id doc) (cdr (lifestream-doc-key doc)))))
+    (or (lifestream-doc-id doc)
+        (let ((key (lifestream-doc-key doc)))
+          (if (consp key) (cdr key) key)))))
 
 (defun lifestream-summary--count (number noun)
   "Return text for NUMBER of NOUN, with a plural s if needed."
