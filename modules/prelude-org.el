@@ -61,6 +61,83 @@
   :hook (org-mode . org-appear-mode)
   :config (setq org-hide-emphasis-markers t))
 
+;; Prettify files.  Unlike `org-modern', this replaces characters one by
+;; one, keeps `org-indent', and works in a terminal.
+(setq org-ellipsis " ⋯"
+      org-fontify-done-headline t
+      org-todo-keyword-faces '(("DOING" . (:inherit (bold font-lock-function-name-face)))))
+
+(defvar +org-pretty-bullets ["◉" "○" "◈" "◇" "▸"]
+  "Bullets for the levels of headings.")
+
+(defun +org-pretty--show (group string &optional face)
+  "Show the text matched by GROUP as STRING, with FACE if non-nil.
+Return nil, as `font-lock-keywords' expects."
+  (add-text-properties (match-beginning group) (match-end group)
+                       (list 'display (if face (propertize string 'face face) string)))
+  nil)
+
+(defun +org-pretty--table ()
+  "Draw the lines of the table row that was matched."
+  (let* ((beg (match-beginning 1)) (end (match-end 1))
+         (rule (eq (char-after (1+ beg)) ?-)))
+    (save-excursion
+      (goto-char beg)
+      (while (re-search-forward (if rule "[-+|]" "|") end t)
+        (let ((pos (1- (point))))
+          (put-text-property
+           pos (point) 'display
+           (pcase (char-after pos)
+             ;; New strings, as equal neighbors would be shown only once.
+             (?- (string ?─))
+             (?+ (string ?┼))
+             (_ (string (cond ((not rule) ?│) ((= pos beg) ?├) (t ?┤)))))))))
+    nil))
+
+(defvar +org-pretty-keywords
+  '(("^\\(\\*+\\)\\* "
+     (1 (+org-pretty--show 1 (make-string (- (match-end 1) (match-beginning 1)) ?\s))))
+    ("^\\**\\(\\*\\) "
+     (1 (+org-pretty--show
+         1 (aref +org-pretty-bullets
+                 (min (1- (length +org-pretty-bullets))
+                      (- (match-beginning 1) (match-beginning 0)))))))
+    ("^[ \t]*\\([-+]\\) " (1 (+org-pretty--show 1 (if (eq (char-after (match-beginning 1)) ?-) "•" "◦"))))
+    ("^[ \t]*\\(?:[-+*]\\|[0-9]+[.)]\\) +\\(\\[\\([ X-]\\)\\]\\) "
+     (1 (+org-pretty--show 1 (pcase (char-after (match-beginning 2))
+                               (?X "☑") (?- "◪") (_ "☐"))
+                           (if (eq (char-after (match-beginning 2)) ?X) 'success 'org-checkbox))))
+    ;; The same glyphs as in the agenda.
+    ("\\_<\\(SCHEDULED:\\) +<" (1 (+org-pretty--show 1 "◷" 'success)))
+    ("\\_<\\(DEADLINE:\\) +<" (1 (+org-pretty--show 1 "⚑" 'error)))
+    ("^[ \t]*\\(#\\+\\(?:begin\\|BEGIN\\)_\\)\\S-" (1 (+org-pretty--show 1 "╭─ " 'shadow)))
+    ("^[ \t]*\\(#\\+\\(?:end\\|END\\)_\\)\\S-" (1 (+org-pretty--show 1 "╰─ " 'shadow)))
+    ("^[ \t]*\\(-\\{5,\\}\\)[ \t]*$" (1 (+org-pretty--show 1 (make-string 40 ?─) 'shadow)))
+    ("^[ \t]*\\(|.*|\\)[ \t]*$" (1 (+org-pretty--table))))
+  "Keywords for `+org-pretty-mode'.")
+
+(define-minor-mode +org-pretty-mode
+  "Show bullets, checkboxes, tables and blocks with nicer characters.
+The text of the file does not change."
+  :lighter nil
+  (if +org-pretty-mode
+      (progn
+        (setq-local font-lock-extra-managed-props
+                    (cl-adjoin 'display font-lock-extra-managed-props))
+        (font-lock-add-keywords nil +org-pretty-keywords 'append))
+    (font-lock-remove-keywords nil +org-pretty-keywords))
+  (font-lock-flush))
+(add-hook 'org-mode-hook #'+org-pretty-mode)
+
+(defvar org-indent--heading-line-prefixes)
+(defun +org-indent-blank-stars (&rest _)
+  "Indent headings with spaces.  Org uses stars in the background color,
+which are visible if the terminal has another background."
+  (dotimes (i (length org-indent--heading-line-prefixes))
+    (aset org-indent--heading-line-prefixes i
+          (subst-char-in-string ?* ?\s (aref org-indent--heading-line-prefixes i)))))
+(advice-add 'org-indent--compute-prefixes :after #'+org-indent-blank-stars)
+
 ;; Agenda appearance, like that of `lifestream': the time or the days
 ;; until it is due, a glyph, the title, and dimmed details at the right.
 (setq org-agenda-show-all-dates nil     ; only days that have something
