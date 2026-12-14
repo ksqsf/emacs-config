@@ -61,6 +61,110 @@
   :hook (org-mode . org-appear-mode)
   :config (setq org-hide-emphasis-markers t))
 
+;; Agenda appearance, like that of `lifestream': the time or the days
+;; until it is due, a glyph, the title, and dimmed details at the right.
+(setq org-agenda-show-all-dates nil     ; only days that have something
+      org-agenda-format-date #'+org-agenda-format-date
+      org-agenda-day-face-function (lambda (_date) '(bold font-lock-keyword-face))
+      org-agenda-prefix-format
+      (mapcar (lambda (type)
+                ;; "%.0t" shows nothing, but makes Org remove the time from
+                ;; the title.
+                (cons type "  %(+org-agenda-prefix time extra category)%?.0t"))
+              '(agenda todo tags search))
+      ;; `+org-agenda-prefix' reads these.
+      org-agenda-scheduled-leaders '("◷" "◷-%d")
+      org-agenda-deadline-leaders '("⚑" "⚑+%d" "⚑-%d")
+      org-agenda-tags-column 62
+      org-agenda-block-separator ""
+      ;; No lines for hours, only for the current time.
+      org-agenda-time-grid '((daily today require-timed) () "" "")
+      org-agenda-current-time-string "now ────────")
+
+(defun +org-agenda-format-date (date)
+  "Return the heading for DATE, a list (MONTH DAY YEAR)."
+  (let* ((day (calendar-absolute-from-gregorian date))
+         (time (org-time-from-absolute day))
+         (text (format-time-string
+                (if (equal (nth 2 date) (nth 5 (decode-time))) "%a %d %b" "%a %d %b %Y")
+                time)))
+    (pcase (- day (org-today))
+      (0 (concat "Today · " text))
+      (1 (concat "Tomorrow · " text))
+      (-1 (concat "Yesterday · " text))
+      (_ text))))
+
+(defun +org-agenda-prefix (time extra category)
+  "Return what is shown before the title of an agenda entry.
+TIME, EXTRA and CATEGORY are those of `org-agenda-format-item'."
+  (pcase-let* ((`(,start ,end) (split-string time "-"))
+               (known (string-match "\\`\\([◷⚑]\\)\\([-+][0-9]+\\)?\\'" extra))
+               (glyph (cond (known (match-string 1 extra))
+                            ;; The time grid has no category.
+                            ((equal category "") " ")
+                            (t "○")))
+               (days (and known (match-string 2 extra)))
+               (days (and days (concat days "d")))
+               (timed (not (string-empty-p start))))
+    (concat (format "%5s  %s " (if timed start (or days "")) glyph)
+            (and end (format "–%s " end))
+            (and timed days (concat days " "))
+            (and (not known) (not (string-empty-p extra))
+                 (concat (string-trim extra) " ")))))
+
+(defun +org-agenda-mode-setup ()
+  "Use colors only for what is due."
+  (setq-local truncate-lines t)
+  (pcase-dolist (`(,face . ,new) '((org-scheduled . default)
+                                   (org-scheduled-today . default)
+                                   (org-upcoming-deadline . default)
+                                   (org-upcoming-distant-deadline . default)
+                                   (org-scheduled-previously . warning)
+                                   (org-imminent-deadline . warning)
+                                   (org-agenda-done . shadow)))
+    (face-remap-set-base face new)))
+(add-hook 'org-agenda-mode-hook #'+org-agenda-mode-setup)
+
+(defun +org-agenda-prettify ()
+  "Dim details, show categories at the right, and separate days.
+Org calls this for the whole agenda, and for single lines that changed."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (cond ((org-get-at-bol 'org-hd-marker)
+               (+org-agenda-prettify-line))
+              ((org-get-at-bol 'org-agenda-date-header)
+               (unless (or (bobp) (eq (char-before (1- (point))) ?\n))
+                 ;; The point must stay at the heading.
+                 (insert-before-markers
+                  (apply #'propertize "\n" (text-properties-at (1- (point))))))))
+        (forward-line 1)))))
+(add-hook 'org-agenda-finalize-hook #'+org-agenda-prettify)
+
+(defun +org-agenda-prettify-line ()
+  "Prettify the agenda entry at point."
+  (let* ((start (point))
+         (end (line-end-position))
+         (title (text-property-any start end 'org-heading t))
+         (category (org-get-at-bol 'org-category)))
+    (when title
+      (put-text-property start title 'face 'shadow)
+      (save-excursion
+        (when (re-search-forward "[◷⚑]" title t)
+          (put-text-property (1- (point)) (point) 'face
+                             (if (eq (char-before) ?⚑) 'error 'success)))))
+    (unless (or (member category '(nil ""))
+                (text-property-any start end '+org-agenda-category t))
+      (save-excursion
+        (goto-char end)
+        (let ((properties (text-properties-at start)))
+          (insert (apply #'propertize
+                         (concat (make-string (max 2 (- 62 (current-column))) ?\s)
+                                 category)
+                         (append '(face shadow +org-agenda-category t)
+                                 (org-plist-delete properties 'face)))))))))
+
 ;; LaTeX preview
 (setq org-latex-preview-ltxpng-directory (no-littering-expand-var-file-name "org/ltxpng"))
 (setq org-preview-latex-default-process 'xelatex)
