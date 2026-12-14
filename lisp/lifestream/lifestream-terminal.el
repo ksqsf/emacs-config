@@ -88,7 +88,7 @@ Called without arguments, it must return the terminal's buffer."
       (if (integerp child) child (process-id process)))))
 
 (defun lifestream-terminal--claude-session (pid)
-  "Return (ID . NAME) of the Claude Code session of process PID, or nil.
+  "Return the ID of the Claude Code session of process PID, or nil.
 This reads a file that Claude Code keeps for its own use, so it may stop
 working; sessions are then identified by project."
   (ignore-errors
@@ -100,19 +100,18 @@ working; sessions are then identified by project."
                   (json-parse-buffer :object-type 'alist :null-object nil))))
       (when (and (eql pid (alist-get 'pid data))
                  (stringp (alist-get 'sessionId data)))
-        (cons (alist-get 'sessionId data) (alist-get 'name data))))))
+        (alist-get 'sessionId data)))))
 
 (defun lifestream-terminal--session (program pid attributes)
-  "Return (ID . NAME) of the session of PROGRAM in process PID, or nil.
+  "Return the ID of the session of PROGRAM in process PID, or nil.
 ATTRIBUTES are those of the process."
   (or (and (equal program "claude")
            (lifestream-terminal--claude-session pid))
-      (when-let* ((id (lifestream-agent-logs-running
-                       program
-                       (or (file-symlink-p (format "/proc/%d/cwd" pid))
-                           (expand-file-name default-directory))
-                       (float-time (alist-get 'start attributes)))))
-        (list id))))
+      (lifestream-agent-logs-running
+       program
+       (or (file-symlink-p (format "/proc/%d/cwd" pid))
+           (expand-file-name default-directory))
+       (float-time (alist-get 'start attributes)))))
 
 (defun lifestream-terminal--describe ()
   "Describe the terminal in the current buffer, or the agent running in it.
@@ -123,11 +122,12 @@ IDs have the form PROGRAM:SESSION, or \"shell:DIRECTORY\"."
            (attributes (and pid (process-attributes pid)))
            (agent (and pid (lifestream-terminal--agent attributes))))
       (if agent
-          (pcase-let ((`(,session . ,name)
-                       (lifestream-terminal--session agent pid attributes)))
+          (let ((session (lifestream-terminal--session agent pid attributes)))
             ;; A new session may have no log yet.  It will have one soon.
             (when (or session (null (lifestream-agent-logs--files agent)))
-              (lifestream-terminal--agent-document agent session name)))
+              (lifestream-terminal--agent-document
+               agent session
+               (and session (lifestream-agent-logs-find-name agent session)))))
         (let ((root (lifestream-project-directory)))
           (list :id (concat "shell:" root)
                 :file root
@@ -172,7 +172,10 @@ NAME is its title; both may be nil."
                         (lifestream-terminal--agent-document
                          (lifestream-agent-session-program session)
                          (lifestream-agent-session-id session)
-                         (lifestream-agent-logs-title session)))))
+                         (lifestream-agent-logs-name
+                          (lifestream-agent-session-program session)
+                          (lifestream-agent-session-id session)
+                          (lifestream-agent-session-log session))))))
             (take limit (sort sessions (lambda (a b) (> (car a) (car b))))))))
 
 (defun lifestream-terminal--input ()

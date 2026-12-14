@@ -149,10 +149,11 @@ This overrides the glyphs of providers.  Documents without any glyph are
 marked as edited or read."
   :type '(alist :key-type string :value-type string))
 
-(defcustom lifestream-agent-titles nil
-  "Whether to store the titles that coding agents give to their sessions.
-Titles make sessions easy to tell apart, but they are usually made from
-your conversation.  If nil, show the start of the session ID instead."
+(defcustom lifestream-agent-titles t
+  "Whether to show and store the names of the sessions of coding agents.
+Names make sessions easy to tell apart, but unless you chose them, they
+are usually made from your conversation.  If nil, or for sessions without
+a name, show the start of the session ID instead."
   :type 'boolean)
 
 (defface lifestream-day '((t :inherit (bold font-lock-keyword-face)))
@@ -1002,7 +1003,8 @@ If LIMIT is nil, return all."
 
 (defun lifestream--merge (live stored)
   "Return the documents in LIVE and STORED, each of them once.
-A document in both is shown at its latest activity."
+A document in both is shown at its latest activity, with the title from
+LIVE."
   (let ((by-id (make-hash-table)) (seen (make-hash-table)) merged)
     (dolist (doc stored) (puthash (car doc) doc by-id))
     (dolist (doc live)
@@ -1014,7 +1016,10 @@ A document in both is shown at its latest activity."
                                    (list key)))))
                    (other (and id (gethash id by-id))))
         (cond ((not id) (push doc merged))
-              ((and other (>= (nth 5 other) time)))
+              ((and other (>= (nth 5 other) time))
+               (puthash id t seen)
+               (push (append (take 4 other) (list (nth 4 doc)) (nthcdr 5 other))
+                     merged))
               (t (puthash id t seen)
                  (push (append (list id) (take 4 (cdr doc))
                                (list time

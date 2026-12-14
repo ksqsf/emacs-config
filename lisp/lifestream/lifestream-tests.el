@@ -251,16 +251,19 @@
               (should (equal (concat "claude:" dir)
                              (plist-get (lifestream-terminal--describe) :id)))
               (make-directory (expand-file-name "sessions" dir))
-              (write-region (format "{\"pid\":%d,\"sessionId\":\"abc\",\"name\":\"Secret\"}"
+              (write-region (format "{\"pid\":%d,\"sessionId\":\"abc\"}"
                                     pid)
                             nil (expand-file-name (format "sessions/%d.json" pid)
                                                   dir))
+              (make-directory (expand-file-name "projects/x" dir) t)
+              (write-region "{\"aiTitle\":\"Secret\"}" nil
+                            (expand-file-name "projects/x/abc.jsonl" dir))
               (let ((subject (lifestream-terminal--describe)))
                 (should (equal "claude:abc" (plist-get subject :id)))
+                (should (equal "claude · Secret" (plist-get subject :title))))
+              (let* ((lifestream-agent-titles nil)
+                     (subject (lifestream-terminal--describe)))
                 (should-not (string-search "Secret" (plist-get subject :title))))
-              (let ((lifestream-agent-titles t))
-                (should (equal "claude · Secret"
-                               (plist-get (lifestream-terminal--describe) :title))))
               (should (eq buffer (lifestream-terminal--open "claude:abc" dir)))
               ;; Sessions in one directory stay separate.
               (lifestream-record 'terminal "input" (lifestream-terminal--describe))
@@ -324,9 +327,34 @@
             (codex (concat "terminal:codex:" (funcall id 2)))
             (pi (concat "terminal:pi:" (funcall id 4))))
         (should (equal (funcall shown) `((,claude 1) (,codex 1) (,pi 1))))
-        (should (equal "claude · 论文 · 00000001" (nth 4 (car (lifestream--past)))))
-        (let ((lifestream-agent-titles t))
-          (should (equal "claude · 标题" (nth 4 (car (lifestream--past))))))
+        (let ((titles (lambda () (mapcar (lambda (doc) (nth 4 doc))
+                                         (lifestream--past)))))
+          (should (equal (funcall titles)
+                         '("claude · 标题" "codex · 论文 · 00000002"
+                           "pi · away · 00000004")))
+          (let ((lifestream-agent-titles nil))
+            (should (equal "claude · 论文 · 00000001" (car (funcall titles)))))
+          ;; A name is better than a title, and the last name counts.
+          (lifestream-tests--log
+           (format "%sclaude/projects/x/%s.jsonl" dir (funcall id 1))
+           `((:cwd ,work :timestamp ,(funcall time 9000))
+             (:type "agent-name" :agentName "Mine \"1\"")
+             (:type "ai-title" :aiTitle "标题"))
+           99)
+          (lifestream-tests--log
+           (concat dir "codex/session_index.jsonl")
+           `((:id ,(funcall id 2) :thread_name "Old")
+             (:id ,(funcall id 2) :thread_name "新"))
+           10)
+          (lifestream-tests--log
+           (format "%spi/sessions/--x--/2026-12-01T00-00-00-000Z_%s.jsonl" dir
+                   (funcall id 4))
+           `((:type "session" :timestamp ,(funcall time 400) :cwd "/gone/away")
+             (:type "session_info" :id "a" :name "Pi name")
+             (:type "message" :name "bash"))
+           299)
+          (should (equal (funcall titles)
+                         '("claude · Mine \"1\"" "codex · 新" "pi · Pi name"))))
         (should (equal "/gone/away/" (nth 3 (nth 2 (lifestream--past)))))
         ;; In the past, the others were not there yet.
         (let ((lifestream--as-of (- (float-time) 8500)))
@@ -349,6 +377,8 @@
           (should (car (nth 1 (lifestream--past))))
           (setq lifestream--queue (list (list (- (float-time) 1) "input" subject)))
           (lifestream--flush)
+          ;; Recorded without its name.
+          (should (equal "codex · 新" (nth 4 (car (lifestream--past)))))
           (should (equal (mapcar #'car (funcall shown)) (list codex claude pi))))
         ;; Which one is running?
         (should (equal (funcall id 2) (lifestream-agent-logs-running

@@ -25,7 +25,7 @@
 ;; run.  It is not a provider itself.
 ;;
 ;; Of a log, only the beginning is read, for the directory and the time that
-;; the session started.  The session was last active when the log was last
+;; the session started, and the end, for its name.  The session was last active when the log was last
 ;; written.  These are files that the agents keep for their own use, so
 ;; future versions of them may need changes here.
 
@@ -37,13 +37,16 @@
 (defcustom lifestream-agent-logs
   '(("claude" :home "~/.claude" :variable "CLAUDE_CONFIG_DIR"
      :pattern "projects/*/*.jsonl"
+     :names ("\"customTitle\":" "\"agentName\":" "\"aiTitle\":")
      :resume "claude --resume %s")
     ("codex" :home "~/.codex" :variable "CODEX_HOME"
      :pattern "sessions/*/*/*/rollout-*.jsonl"
      :skip "\"source\":{\"subagent\""
+     :index "session_index.jsonl"
      :resume "codex resume %s")
     ("pi" :home "~/.pi/agent" :variable "PI_CODING_AGENT_DIR"
      :pattern "sessions/*/*.jsonl"
+     :names ("\"type\":\"session_info\"[^\n]*?\"name\":")
      :resume "pi --session %s"))
   "Where coding agents keep the logs of their sessions.
 Each element is a program name, followed by these properties:
@@ -53,6 +56,9 @@ Each element is a program name, followed by these properties:
   :pattern   wildcard pattern for the logs, relative to that directory;
              their names must end in the session ID, a UUID, and \".jsonl\"
   :skip      regexp; leave out logs that match it near the beginning
+  :names     regexps for what precedes the name of the session in the log,
+             best first; the last match counts
+  :index     file with the names of all sessions, in that directory
   :resume    shell command to resume a session, with %s for its ID"
   :group 'lifestream
   :type '(alist :key-type string :value-type plist))
@@ -65,15 +71,19 @@ Each element is a program name, followed by these properties:
   "Map from logs to (DIRECTORY . START), or to `skip'.
 The beginning of a log does not change.")
 
+(defun lifestream-agent-logs--home (properties)
+  "Return the directory of the program with PROPERTIES."
+  (let ((variable (plist-get properties :variable)))
+    (or (and variable (getenv variable))
+        (plist-get properties :home))))
+
 (defun lifestream-agent-logs--files (program)
   "Return the logs of PROGRAM."
   (when-let* ((properties (cdr (assoc program lifestream-agent-logs))))
-    (let ((variable (plist-get properties :variable)))
-      (file-expand-wildcards
-       (expand-file-name (plist-get properties :pattern)
-                         (or (and variable (getenv variable))
-                             (plist-get properties :home)))
-       t))))
+    (file-expand-wildcards
+     (expand-file-name (plist-get properties :pattern)
+                       (lifestream-agent-logs--home properties))
+     t)))
 
 (defun lifestream-agent-logs--string (key)
   "Return the first string value of KEY in the current buffer, or nil."
@@ -135,19 +145,75 @@ program runs twice in the same directory."
         (setq best session)))
     (and best (lifestream-agent-session-id best))))
 
-(defun lifestream-agent-logs-title (session)
-  "Return the title of SESSION if `lifestream-agent-titles' is non-nil."
-  (when (and lifestream-agent-titles
-             (equal (lifestream-agent-session-program session) "claude"))
+(defvar lifestream-agent-logs--names (make-hash-table :test #'equal)
+  "Map from files to (TIME . VALUE), where TIME is when they were changed.")
+
+(defun lifestream-agent-logs--cached (file function)
+  "Return the value of FUNCTION, called with FILE, unless FILE is unchanged.
+Then return the last value.  If there is no FILE, return nil."
+  (when-let* ((attributes (file-attributes file)))
+    (let ((time (file-attribute-modification-time attributes))
+          (cached (gethash file lifestream-agent-logs--names)))
+      (unless (and cached (time-equal-p time (car cached)))
+        (setq cached (cons time (ignore-errors (funcall function file))))
+        (puthash file cached lifestream-agent-logs--names))
+      (cdr cached))))
+
+(defun lifestream-agent-logs--read-name (log regexps)
+  "Return the last string after one of REGEXPS near the end of LOG, or nil.
+The first of REGEXPS that is found counts."
+  (with-temp-buffer
+    (let ((size (file-attribute-size (file-attributes log)))
+          (coding-system-for-read 'utf-8-unix)
+          (case-fold-search nil))
+      (insert-file-contents log nil (max 0 (- size 262144)) size)
+      (cl-some (lambda (regexp)
+                 (goto-char (point-max))
+                 (when (re-search-backward
+                        (concat regexp "\\(\"\\(?:[^\"\\\n]\\|\\\\.\\)+\"\\)") nil t)
+                   (ignore-errors (json-parse-string (match-string 1)))))
+               regexps))))
+
+(defun lifestream-agent-logs--read-index (file)
+  "Return a hash table from session IDs to names, read from FILE."
+  (let ((names (make-hash-table :test #'equal))
+        (coding-system-for-read 'utf-8-unix))
     (with-temp-buffer
-      (let* ((log (lifestream-agent-session-log session))
-             (size (file-attribute-size (file-attributes log)))
-             (coding-system-for-read 'utf-8-unix))
-        (insert-file-contents log nil (max 0 (- size 65536)) size)
-        (goto-char (point-max))
-        (when (re-search-backward
-               "\"aiTitle\":\\(\"\\(?:[^\"\\]\\|\\\\.\\)*\"\\)" nil t)
-          (ignore-errors (json-parse-string (match-string 1))))))))
+      (insert-file-contents file)
+      (while (not (eobp))
+        (when-let* ((entry (ignore-errors
+                             (json-parse-string
+                              (buffer-substring (point) (line-end-position)))))
+                    (name (gethash "thread_name" entry)))
+          ;; A later line is a new name.
+          (puthash (gethash "id" entry) name names))
+        (forward-line 1)))
+    names))
+
+(defun lifestream-agent-logs-name (program id log)
+  "Return the name of the session of PROGRAM with ID, or nil.
+LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
+  (when lifestream-agent-titles
+    (let* ((properties (cdr (assoc program lifestream-agent-logs)))
+           (regexps (plist-get properties :names))
+           (index (plist-get properties :index)))
+      (cond
+       (regexps
+        (lifestream-agent-logs--cached
+         log (lambda (log) (lifestream-agent-logs--read-name log regexps))))
+       (index
+        (when-let* ((names (lifestream-agent-logs--cached
+                            (expand-file-name
+                             index (lifestream-agent-logs--home properties))
+                            #'lifestream-agent-logs--read-index)))
+          (gethash id names)))))))
+
+(defun lifestream-agent-logs-find-name (program id)
+  "Return the name of the session of PROGRAM with ID, or nil."
+  (when-let* ((log (cl-find-if (lambda (log)
+                                 (string-suffix-p (concat id ".jsonl") log))
+                               (lifestream-agent-logs--files program))))
+    (lifestream-agent-logs-name program id log)))
 
 (defun lifestream-agent-logs-resume-command (program id)
   "Return the shell command to resume the session of PROGRAM with ID, or nil."
