@@ -78,17 +78,39 @@ FACE is for the name of the file, which was ORIG before it was renamed."
             (and dir (propertize dir 'font-lock-face 'shadow))
             (propertize (substring file (length dir)) 'font-lock-face face))))
 
+(defvar +magit-lazy-diffs t
+  "Whether to process the diffs of folded files in the status buffer later.")
+
 (defun +magit-wash-hunk (wash &rest args)
-  "Call WASH with ARGS, and show the line number in place of the ranges."
-  (let ((start (point)))
-    (prog1 (apply wash args)
-      (+magit-number-lines start (point))
-      (save-excursion
-        (goto-char start)
-        (when (looking-at "@@ -[0-9,]+ \\+\\([0-9]+\\)[0-9,]* @@")
-          ;; The text stays, as Magit makes patches of it.
-          (put-text-property start (match-end 0) 'display
-                             (format " %s " (match-string 1))))))))
+  "Call WASH with ARGS, and show the line number in place of the ranges.
+If the file is folded in a status buffer, keep the text of its hunks
+for when it is unfolded, instead."
+  (let ((section magit-insert-section--current)
+        (start (point)))
+    (if (and +magit-lazy-diffs
+             (derived-mode-p 'magit-status-mode)
+             (magit-file-section-p section)
+             (oref section hidden)
+             (not (oref section washer))
+             (looking-at-p "@@ "))
+        (progn
+          ;; Everything until the next file.
+          (while (and (not (eobp)) (looking-at-p "[-+ @\\\\]"))
+            (unless (re-search-forward "^[^-+ @\\\\]" nil t)
+              (goto-char (point-max)))
+            (unless (eobp) (goto-char (pos-bol))))
+          (let ((text (delete-and-extract-region start (point))))
+            (oset section washer
+                  (lambda () (+magit-insert-hunks section text))))
+          nil)
+      (prog1 (apply wash args)
+        (+magit-number-lines start (point))
+        (save-excursion
+          (goto-char start)
+          (when (looking-at "@@ -[0-9,]+ \\+\\([0-9]+\\)[0-9,]* @@")
+            ;; The text stays, as Magit makes patches of it.
+            (put-text-property start (match-end 0) 'display
+                               (format " %s " (match-string 1)))))))))
 
 (defun +magit-number-lines (start end)
   "Show line numbers for the hunk from START to END.
@@ -119,6 +141,25 @@ These are numbers in the new version, and for removed lines in the old."
 (unless (compiled-function-p (symbol-function '+magit-number-lines))
   (byte-compile '+magit-number-lines))
 
+(defun +magit-insert-hunks (section text)
+  "Insert the hunks in TEXT as the body of SECTION."
+  (let ((lineage (magit-section-lineage section t))
+        (+magit-lazy-diffs nil)
+        (start (point)))
+    (dolist (parent lineage)
+      (set-marker-insertion-type (oref parent end) t))
+    (insert text)
+    (save-restriction
+      (narrow-to-region start (point))
+      (goto-char start)
+      (magit-wash-sequence #'magit-diff-wash-hunk)
+      (goto-char (point-max)))
+    (dolist (parent lineage)
+      (set-marker-insertion-type (oref parent end) nil))
+    (magit-section--set-section-properties section)
+    (magit-section-maybe-remove-heading-map section)
+    (magit-section-maybe-remove-visibility-indicator section)))
+
 (defun +magit-hide-display (section)
   "Hide the line numbers at the start of the folded SECTION, too.
 Emacs shows `display' properties where hidden text starts."
@@ -127,6 +168,12 @@ Emacs shows `display' properties where hidden text starts."
       (when (and (overlay-get overlay 'invisible)
                  (= (overlay-start overlay) start))
         (overlay-put overlay 'display "")))))
+
+(defun +magit-load-diffs (sections)
+  "Process the diffs of SECTIONS now, as a command needs their text."
+  (dolist (section sections sections)
+    (when (and (magit-file-section-p section) (oref section washer))
+      (magit-section--opportunistic-wash section))))
 
 (defun +magit-dim-labels (insert &rest args)
   "Call INSERT with ARGS, and dim the labels of the headers it inserts."
@@ -145,6 +192,8 @@ Emacs shows `display' properties where hidden text starts."
   (advice-add 'magit-diff-wash-hunk :around #'+magit-wash-hunk)
   (advice-add 'magit-section-hide :after #'+magit-hide-display)
   (+magit-set-faces))
+(with-eval-after-load 'magit-apply
+  (advice-add 'magit-apply--get-diffs :filter-return #'+magit-load-diffs))
 (with-eval-after-load 'magit-status
   ;; Ages of commits at the right.
   (setq magit-status-margin '(t age-abbreviated magit-log-margin-width nil 18))
