@@ -952,6 +952,36 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
 
 ;;;; Opening documents
 
+(defun lifestream--link-target (doc)
+  "Return the target of an Org link to DOC, or nil if there is no way to link."
+  (pcase-let* ((file (lifestream-doc-file doc))
+               (`(,provider . ,id)
+                (lifestream--parse-key (lifestream-doc-key doc))))
+    (cond ((null provider)
+           (and (file-name-absolute-p file)
+                (concat "file:" (abbreviate-file-name file))))
+          ((lifestream-provider-link provider)
+           (funcall (lifestream-provider-link provider) id file))
+          ((stringp id)
+           (format "lifestream:%s:%s::%s" (lifestream-provider-name provider) id
+                   (abbreviate-file-name file))))))
+
+(defun lifestream-follow-link (path &rest _)
+  "Open the document that PATH means, from a link of type \"lifestream\".
+PATH is PROVIDER:ID::FILE."
+  (unless (string-match "\\`\\(\\([^:]+\\):.*?\\)::\\(.*\\)\\'" path)
+    (user-error "Not a link to a document: %s" path))
+  (let ((key (match-string 1 path))
+        (name (match-string 2 path))
+        (file (match-string 3 path)))
+    (unless (lifestream--provider name)
+      (user-error "Turn on `lifestream-%s-mode' to open this" name))
+    (lifestream--open
+     (lifestream--make-doc :key key :file (if (string-prefix-p "~" file)
+                                              (expand-file-name file)
+                                            file))
+     #'switch-to-buffer-other-window)))
+
 (defun lifestream--current-file (doc)
   "Return the current file name of DOC."
   (pcase-let* ((file (lifestream-doc-file doc))

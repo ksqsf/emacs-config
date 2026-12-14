@@ -1466,8 +1466,9 @@
           (lifestream-worklog yesterday yesterday)
           (let ((text (concat "Mine\n* Thoughts\nText\n* Worklog\n** p\n"
                               "- DONE [[file:" (abbreviate-file-name p) "t.org][Task]]\n"
-                              "- Commit\n"
-                              "- Agents: Fix · it (claude); 1 unnamed\n"
+                              "- [[lifestream:git:c::" (abbreviate-file-name p) "][Commit]]\n"
+                              "- Agents: [[lifestream:terminal:claude:1::"
+                              (abbreviate-file-name p) "][Fix · it]] (claude); 1 unnamed\n"
                               "- Files: [[file:" (abbreviate-file-name p) "src/a.el][a.el]]\n"
                               "** Other\n- Mail sent: Hi → Ann\n")))
             (setq text (string-replace
@@ -1485,7 +1486,7 @@
             ;; A range of days, and a day without work.
             (setq answer t)
             (lifestream-worklog (time-subtract nil (* 4 86400)) yesterday)
-            (should (string-search "- Old\n- Commit\n" (buffer-string)))
+            (should (string-match-p "\\[Old\\]\\]\n.*\\[Commit\\]\\]\n" (buffer-string)))
             (should-error (lifestream-worklog today today) :type 'user-error)
             (should (string-search "Commit" (buffer-string)))))
         ;; Under a heading of another level, keeping its properties.
@@ -1566,6 +1567,36 @@
         (setq lifestream--as-of (- (float-time) 1000))
         (lifestream--update)
         (should (= draws 0))))))
+
+(ert-deftest lifestream-links ()
+  (require 'org)
+  (lifestream-tests--with-env
+    (let* ((opened nil)
+           (provider (lifestream--provider 'git))
+           (doc (lifestream--make-doc :key (cons provider "abc") :title "A [1] b"
+                                      :file (concat dir "a b::c/")))
+           (target (lifestream--link-target doc)))
+      (cl-letf (((lifestream-provider-open provider)
+                 (lambda (&rest args) (setq opened args) t)))
+        (with-temp-buffer
+          (org-mode)
+          (insert (org-link-make-string target "A [1] b"))
+          (goto-char (+ 3 (point-min)))
+          (org-open-at-point)
+          (should (equal opened (list "abc" (concat dir "a b::c/"))))
+          (require 'ox-ascii)
+          (should (string-match-p
+                   "\\`A .*1.* b\n*\\'"
+                   (org-export-string-as (buffer-string) 'ascii t
+                                         '(:with-toc nil :with-author nil)))))
+        (should-error (lifestream-follow-link "git") :type 'user-error)
+        (should-error (lifestream-follow-link "nope:1::/x") :type 'user-error))
+      ;; Plain files and those without a string for an ID.
+      (should (equal "file:/x/y" (lifestream--link-target
+                                  (lifestream--make-doc :key "/x/y" :file "/x/y"))))
+      (should-not (lifestream--link-target
+                   (lifestream--make-doc :key (cons provider (point-marker))
+                                         :file "/x"))))))
 
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

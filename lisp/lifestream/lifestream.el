@@ -248,7 +248,9 @@ only reported as messages.
   :locate           function called with the :id of a document whose file
                     is gone, returning the new file name or nil
   :link             function called with the :id and :file of a document,
-                    returning the target of an Org link to it, or nil
+                    returning the target of an Org link to it, or nil;
+                    without it, links are of type \"lifestream\" and work
+                    if the :id is a string
   :snooze           function for `lifestream-snooze', see below
   :search           function for `lifestream-search', see below
   :enable, :disable functions without arguments, for anything else
@@ -913,6 +915,18 @@ any project, ask for one."
        (unless names (user-error "No saved streams"))
        (list (completing-read "Stream: " names nil t)))))
   (lifestream-jump-to-bookmark name))
+
+;;;; Org links
+
+(autoload 'lifestream-follow-link "lifestream-view")
+(declare-function org-link-set-parameters "ol" (type &rest parameters))
+
+(with-eval-after-load 'ol
+  (org-link-set-parameters
+   "lifestream"
+   :follow #'lifestream-follow-link
+   ;; It means nothing to others.
+   :export (lambda (path description &rest _) (or description path))))
 
 ;;;; Consult
 

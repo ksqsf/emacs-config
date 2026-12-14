@@ -414,16 +414,11 @@ Elsewhere, summarize the last week."
 
 ;;;; Copying
 
-(defun lifestream-summary--link (doc)
-  "Return an Org link to DOC, or only its title if there is no way to link."
-  (pcase-let* ((file (lifestream-doc-file doc))
-               (title (lifestream-doc-title doc))
-               (`(,provider . ,id)
-                (lifestream--parse-key (lifestream-doc-key doc)))
-               (link (and provider (lifestream-provider-link provider)))
-               (target (if provider
-                           (and link (funcall link id file))
-                         (concat "file:" (abbreviate-file-name file)))))
+(defun lifestream-summary--link (doc &optional title)
+  "Return an Org link to DOC, or only its title if there is no way to link.
+Use TITLE if it is non-nil."
+  (let ((title (or title (lifestream-doc-title doc)))
+        (target (lifestream--link-target doc)))
     (if target (org-link-make-string target title) title)))
 
 (defun lifestream-summary--org ()

@@ -130,8 +130,10 @@ Those without a name are only counted."
         (if (or (string-match-p " · [0-9a-f]\\{8\\}\\'" title)
                 (not (string-match "\\`\\(.*?\\) · \\(.*\\)\\'" title)))
             (cl-incf unnamed)
-          (push (format "%s (%s)" (match-string 2 title) (match-string 1 title))
-                named))))
+          (let ((name (match-string 2 title))
+                (program (match-string 1 title)))
+            (push (format "%s (%s)" (lifestream-summary--link doc name) program)
+                  named)))))
     (string-join
      (append (nreverse named)
              (and (> unnamed 0)
