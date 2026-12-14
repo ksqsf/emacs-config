@@ -219,6 +219,16 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
                                (lifestream-agent-logs--files program))))
     (lifestream-agent-logs-name program id log)))
 
+(defun lifestream-agent-logs-directory (program id)
+  "Return the directory where the session of PROGRAM with ID was started.
+Return nil if this is not known, or if it is gone."
+  (when-let* ((session (cl-find id (lifestream-agent-logs-sessions program)
+                                :key #'lifestream-agent-session-id
+                                :test #'equal))
+              (directory (lifestream-agent-session-directory session))
+              ((file-directory-p directory)))
+    directory))
+
 (defun lifestream-agent-logs-resume-command (program id)
   "Return the shell command to resume the session of PROGRAM with ID, or nil."
   (when-let* ((command (plist-get (cdr (assoc program lifestream-agent-logs))

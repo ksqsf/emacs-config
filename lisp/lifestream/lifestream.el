@@ -433,8 +433,13 @@ If FILE is non-nil, use it as the file.  If DOCUMENT is nil, return nil."
                       (symbol-name name))
             :file (or file (plist-get document :file)
                       (expand-file-name default-directory))
-            :title (substring-no-properties
-                    (or (plist-get document :title) id))))))
+            ;; A document has one line in the stream.
+            :title (replace-regexp-in-string
+                    "[ \t]*[\n\r]+[ \t]*" " "
+                    (string-trim
+                     (substring-no-properties
+                      (or (plist-get document :title) id))
+                     "[\n\r]+" "[\n\r]+"))))))
 
 (defun lifestream--ask-providers (accessor &rest args)
   "Return the first document described by an enabled provider, as a subject.
@@ -587,6 +592,15 @@ Unlike `with-sqlite-transaction', signal an error if committing fails."
       (list :key file :kind "file" :file file
             :title (file-name-nondirectory file))))
 
+(defun lifestream--file-key-p (key)
+  "Return non-nil if the document with KEY may be a file itself.
+Others, such as Org entries, are only in a file."
+  (let ((parsed (lifestream--parse-key key)))
+    (or (null parsed)
+        ;; It may belong to a provider that is not loaded.
+        (null (car parsed))
+        (lifestream-provider-describe-file (car parsed)))))
+
 (defun lifestream--store (time action subject)
   "Store that ACTION happened to SUBJECT at TIME.
 SUBJECT is a file name, or a plist as returned by `lifestream--subject'.
@@ -602,10 +616,12 @@ Files are described only now, to keep recording fast."
                        ;; when the key changes, e.g. because an integration
                        ;; was turned on or off.
                        (and (stringp subject)
-                            (sqlite-select
-                             db "SELECT id FROM documents WHERE file = ?
-                                 ORDER BY id DESC LIMIT 1"
-                             (list file)))))))
+                            (cl-remove-if-not
+                             (lambda (row) (lifestream--file-key-p (cadr row)))
+                             (sqlite-select
+                              db "SELECT id, key FROM documents WHERE file = ?
+                                  ORDER BY id DESC"
+                              (list file))))))))
     (if id
         (sqlite-execute db "UPDATE documents
                             SET key = ?, kind = ?, file = ?, title = ?

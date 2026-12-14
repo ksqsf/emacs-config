@@ -233,10 +233,16 @@ sessions can be resumed, also type the command to do so."
                                  (ignore-errors (lifestream-terminal--describe))
                                  :id))))
                   (buffer-list))
-      (let ((default-directory directory)
-            (command (and (string-match "\\`\\([^:]+\\):\\([^/].*\\)" id)
-                          (lifestream-agent-logs-resume-command
-                           (match-string 1 id) (match-string 2 id)))))
+      (let* ((session (and (string-match "\\`\\([^:]+\\):\\([^/].*\\)" id)
+                           (list (match-string 1 id) (match-string 2 id))))
+             (command (and session
+                           (apply #'lifestream-agent-logs-resume-command session)))
+             ;; Claude Code finds a session only where it was started, and
+             ;; DIRECTORY is the root of the project.
+             (directory (or (and command
+                                 (apply #'lifestream-agent-logs-directory session))
+                            directory))
+             (default-directory directory))
         (unless (file-directory-p directory)
           (user-error "No longer exists: %s" (abbreviate-file-name directory)))
         (let ((buffer (funcall lifestream-terminal-function)))

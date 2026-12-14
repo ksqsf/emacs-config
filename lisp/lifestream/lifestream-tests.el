@@ -1721,5 +1721,77 @@
         (should (equal '(nil t nil t) (mapcar test '("a" "b" "a" "b"))))
         (should (= calls 2))))))
 
+(defun lifestream-tests--search-text (q &optional f) (lifestream-search q nil f) (while lifestream-search--processes (accept-process-output nil 0.05)) (buffer-substring-no-properties (point-min) (point-max)))
+
+(ert-deftest lifestream-saving-keeps-entries-in-file ()
+  (lifestream-tests--with-env (require 'lifestream-org) (lifestream-mode 1) (lifestream-org-mode 1)
+    (let ((f (expand-file-name "t.org" dir)))
+      (lifestream-record 'org "done" (list :id "(path \"Task\")" :kind "done" :file f :title "Task"))
+      (lifestream-tests--save f "* Task\n")
+      (should (equal (sort (mapcar #'lifestream-doc-title (lifestream-tests--docs)) #'string<) '("Task" "t.org"))))))
+
+(ert-deftest lifestream-search-until ()
+  (lifestream-tests--with-env (lifestream-mode 1)
+    (let ((f (expand-file-name "a.txt" dir)))
+      (lifestream-tests--save f "needle") (lifestream-tests--docs)
+      (sqlite-execute (lifestream--db) "INSERT INTO events (document,time,action) SELECT id, ?, 'save' FROM documents" (list (- (float-time) (* 3 86400))))
+      (should (string-match-p "a\\.txt" (lifestream-tests--search-text "needle")))
+      (should (string-match-p "a\\.txt" (lifestream-tests--search-text "needle until:2d")))
+      (should (string-match-p "a\\.txt" (lifestream-tests--search-text "needle" "until:2d"))))))
+
+(ert-deftest lifestream-titles-are-one-line ()
+  (lifestream-tests--with-env (lifestream-mode 1)
+    (lifestream-defprovider tests-lines "x" :kind "k") (lifestream-tests-lines-mode 1)
+    (lifestream-record 'tests-lines "x" (list :id "1" :title "one\ntwo" :file "/p/"))
+    (lifestream)
+    (should-not (string-match-p "one\ntwo" (buffer-string)))))
+
+(ert-deftest lifestream-snooze-done-agenda-entry ()
+  (lifestream-tests--with-env (require 'org) (require 'lifestream-org-agenda) (lifestream-mode 1)
+    (let* ((f (expand-file-name "t.org" dir)) (m (progn (write-region "* DONE Task\n" nil f) (with-current-buffer (find-file-noselect f) (org-mode) (copy-marker 1)))))
+      (lifestream-org-agenda-mode 1) (lifestream)
+      (let ((inhibit-read-only t) (doc (lifestream--live-doc (lifestream--provider 'org-agenda) (list :id m :kind "scheduled" :file f :title "Task" :time (+ 9000 (float-time))))))
+        (erase-buffer) (insert (propertize "x\n" 'lifestream-document doc)) (goto-char 1)
+        (ignore-errors (lifestream-snooze (+ 90000 (float-time)))))
+      (should-not (caar (sqlite-select (lifestream--db) "SELECT key FROM documents WHERE key LIKE 'org-agenda:%'"))))))
+
+(ert-deftest lifestream-terminal-resumes-in-own-directory ()
+  (lifestream-tests--with-env (require 'lifestream-terminal)
+    (let* ((id "11111111-2222-3333-4444-555555555555") (sub (expand-file-name "repo/sub/" dir)) (repo (expand-file-name "repo/" dir)) used)
+      (make-directory sub t) (make-directory (expand-file-name ".git" repo))
+      (let ((log (expand-file-name (format "none/projects/x/%s.jsonl" id) dir)))
+        (make-directory (file-name-directory log) t)
+        (write-region (format "{\"cwd\":\"%s\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n" (directory-file-name sub)) nil log))
+      (let* ((lifestream-terminal-function (lambda () (setq used default-directory) (get-buffer-create " *lifestream tests*")))
+             (doc (car (lifestream-terminal--past (float-time) 5 nil))))
+        (lifestream-terminal--open (plist-get doc :id) (plist-get doc :file))
+        (should (equal used sub))))))
+
+(ert-deftest lifestream-search-empty-repository ()
+  (lifestream-tests--with-env (require 'lifestream-git) (lifestream-mode 1) (lifestream-git-mode 1)
+    (let ((default-directory dir)) (call-process "git" nil nil nil "init" "-q"))
+    (lifestream-tests--save (expand-file-name "a.txt" dir) "needle")
+    (should-not (string-match-p "git:" (lifestream-tests--search-text "needle")))))
+
+(ert-deftest lifestream-search-documents-in-same-file ()
+  (with-temp-buffer (insert "/f\0" "1:foo\n/f\0" "2:bar\n") (goto-char 1)
+    (let ((d (lambda (i) (lifestream--make-doc :id i :key "k" :file "/f"))))
+      (should (equal '(2 2) (mapcar (lambda (x) (length (cdr x))) (lifestream-search--found-files (list (funcall d 1) (funcall d 2)) '("foo" "bar"))))))))
+
+(ert-deftest lifestream-agent-logs-unicode-directory ()
+  (lifestream-tests--with-env
+    (let ((log (expand-file-name "l" dir))) (let ((coding-system-for-write 'utf-8)) (write-region "{\"cwd\":\"/tmp/笔记\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n" nil log))
+      (should (equal "/tmp/笔记/" (car (lifestream-agent-logs--read log nil)))))))
+
+(ert-deftest lifestream-header-line-percent ()
+  (with-temp-buffer (lifestream-view-mode) (setq lifestream--directory "/a%b/") (should (string-match-p "a%%b" (lifestream--header-line)))))
+
+(ert-deftest lifestream-forget-only-reminder ()
+  (lifestream-tests--with-env (lifestream-mode 1)
+    (let ((f (expand-file-name "a" dir))) (lifestream-tests--save f) (lifestream)
+      (cl-letf (((symbol-function 'y-or-n-p) #'always)) (lifestream-snooze (+ 90000 (float-time)))
+        (goto-char (point-min)) (while (not (get-text-property (point) 'lifestream-document)) (forward-line))
+        (lifestream-forget) (should (= 1 (length (lifestream-tests--docs))))))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

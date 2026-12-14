@@ -26,6 +26,12 @@
 
 ;;; Code:
 
+;; lifestream.el loads this file, so do not load that one from here, except
+;; to compile: its macros and structures must be known then.
+(eval-when-compile
+  (when (bound-and-true-p byte-compile-current-file)
+    (require 'lifestream)))
+
 ;;;; Viewer
 
 (defvar-local lifestream--as-of nil
@@ -580,7 +586,9 @@ If there are no streams any more, stop the timer."
   "Return the header line of the viewer."
   (concat " Lifestream · "
           (if lifestream--directory
-              (concat (abbreviate-file-name lifestream--directory) " · ")
+              (concat (string-replace "%" "%%" (abbreviate-file-name
+                                                lifestream--directory))
+                      " · ")
             "")
           (cond (lifestream--around
                  (concat (format-time-string "%a %d %b %H:%M–"
@@ -1118,6 +1126,10 @@ ALL-DAY means that only the day of TIME was chosen."
       (setq result (funcall snooze (cdr parsed) (lifestream-doc-file doc) (lifestream-doc-kind doc)
                             time all-day)))
     (cond ((eq result t))
+          ;; It cannot be stored, so there can be no reminder.
+          ((and (consp parsed) (not (stringp (cdr parsed))))
+           (unless result
+             (user-error "This is done already; refresh the stream")))
           ((> time now)
            (lifestream--store-reminder doc time)
            (unless result

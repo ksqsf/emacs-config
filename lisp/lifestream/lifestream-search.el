@@ -182,7 +182,8 @@ All of WORDS must be in the file, but not in the same line."
             (push (list here number text) (gethash file lines))))))
     (cl-loop
      for doc in docs
-     for found = (nreverse (gethash (lifestream-doc-file doc) lines))
+     ;; A copy, as several documents can have the same file.
+     for found = (reverse (gethash (lifestream-doc-file doc) lines))
      when (and found
                (cl-every (lambda (word)
                            (cl-some (lambda (line) (member word (car line)))
@@ -448,7 +449,13 @@ were searched for."
           lifestream-search--excluded (lifestream--exclusion-test))
     (erase-buffer)
     (insert "\nSearching…\n")
-    (let ((docs (cl-remove-if-not predicate (lifestream--candidates nil nil))))
+    (let ((docs (cl-remove-if-not
+                 predicate
+                 (lifestream--candidates
+                  ;; With until:, documents count as they were then.
+                  (let ((lifestream--filter (concat lifestream--filter " " filter)))
+                    (lifestream--until))
+                  nil))))
       (dolist (doc docs)
         (when (lifestream-search-match-p words (lifestream-doc-title doc))
           (lifestream-search--add doc nil)))

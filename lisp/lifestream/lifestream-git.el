@@ -119,7 +119,11 @@ are more options for \"git log\"."
                         "--regexp-ignore-case"
                         (mapcar (lambda (word) (concat "--grep=" word)) words)))
              (lambda () (lifestream-git--found root words))))
-     (lifestream-git--roots directory))))
+     ;; Git fails in repositories without commits.
+     (cl-remove-if-not (lambda (root)
+                         (lifestream-git--call
+                          root "rev-parse" "--quiet" "--verify" "HEAD"))
+                       (lifestream-git--roots directory)))))
 
 (defun lifestream-git--found (root words)
   "Return the commits of ROOT in the current buffer, with lines with WORDS."
