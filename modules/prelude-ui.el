@@ -13,6 +13,10 @@
   (when (version<= "31" emacs-version)
     (standard-display-unicode-special-glyphs)
     (set-display-table-slot standard-display-table 5 ?│)  ;; ?┃ ?┆ ?┇
+    (set-display-table-slot standard-display-table 'truncation
+                            (make-glyph-code ?… 'shadow))
+    (set-display-table-slot standard-display-table 'wrap
+                            (make-glyph-code ?↩ 'shadow))
     (set-display-table-slot standard-display-table
                             'box-down-right (make-glyph-code #x256d))
     (set-display-table-slot standard-display-table

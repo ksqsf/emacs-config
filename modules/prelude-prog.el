@@ -220,6 +220,16 @@ The history is stored in FILENAME."
   ;; diff-hl-dired-mode is buggy.
   ;; :hook (dired-mode . diff-hl-dired-mode)
   :config
+  ;; Thin bars in the margin.
+  (setq diff-hl-margin-symbols-alist
+        '((insert . "▎") (delete . "▎") (change . "▎")
+          (unknown . "?") (ignored . "i") (reference . " ")))
+  (with-eval-after-load 'diff-hl-margin
+    (pcase-dolist (`(,face . ,color) '((diff-hl-margin-insert . success)
+                                       (diff-hl-margin-delete . error)
+                                       (diff-hl-margin-change . font-lock-function-name-face)))
+      (set-face-attribute face nil :foreground 'unspecified :background 'unspecified
+                          :inherit color)))
   (diff-hl-margin-mode)
   (add-hook 'magit-pre-refresh-hook 'diff-hl-magit-pre-refresh)
   (add-hook 'magit-post-refresh-hook 'diff-hl-magit-post-refresh)
@@ -279,6 +289,11 @@ The history is stored in FILENAME."
   :config
   (when (version< emacs-version "32")
     (setopt flymake-show-diagnostics-at-end-of-line 'short))
+  ;; As in the mode line.
+  (setopt flymake-margin-indicators-string
+          '((error "✖" compilation-error)
+            (warning "▲" compilation-warning)
+            (note "•" compilation-info)))
   (setopt flymake-inline-diagnostics
           '((current-line . fancy)
             (t . short))))
