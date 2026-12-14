@@ -29,7 +29,7 @@
   :group '+ml)
 
 (defvar +ml-optional
-  '(flags clock flymake process vc agenda mode input coding dir misc)
+  '(flags clock flymake process minor vc agenda mode input coding dir misc)
   "Parts that may be left out, the most important first.")
 
 (defvar flymake-mode)
@@ -233,6 +233,18 @@ KEY is compared with `equal', so strings that are `eq' are fast."
                'mouse-face 'mode-line-highlight
                'local-map mode-line-major-mode-keymap)))
 
+(defun +ml--minor ()
+  "Return the indicators of minor modes, except those that are diminished."
+  (let ((text (string-trim
+               (format-mode-line
+                ;; `+ml--flymake' shows more.
+                (remq (assq 'flymake-mode minor-mode-alist) minor-mode-alist)))))
+    (unless (equal text "")
+      (propertize text
+                  'help-echo "mouse-1: minor mode menu"
+                  'mouse-face 'mode-line-highlight
+                  'local-map mode-line-minor-mode-keymap))))
+
 (defun +ml--input ()
   "Return the input method."
   (and current-input-method-title
@@ -390,6 +402,7 @@ the agenda was used once."
                             ('process (+ml--process))
                             ('vc (+ml--vc))
                             ('mode (+ml--mode))
+                            ('minor (+ml--minor))
                             ('input (+ml--input))
                             ('coding (+ml--coding))
                             ('dir (+ml--dir))
@@ -402,7 +415,7 @@ the agenda was used once."
       (let ((left (concat number " " state icon (alist-get 'dir parts) name
                           (show 'vc) (show 'process) (show 'flags)))
             (right (concat (show 'misc) (show 'clock) (show 'agenda) (show 'flymake) (show 'input) (show 'coding)
-                           (show 'mode) "  " position)))
+                           (show 'mode) (show 'minor) "  " position)))
         (+ml--escape
          (concat left
                  (if (display-graphic-p)
@@ -417,7 +430,7 @@ the agenda was used once."
 ;; The modules are not compiled, but this runs all the time.
 (require 'bytecomp)
 (dolist (function '(+ml-render +ml--escape +ml--number +ml--state +ml--icon +ml--name
-                    +ml--dir +ml--vc +ml--flymake +ml--flags +ml--process +ml--mode
+                    +ml--dir +ml--vc +ml--flymake +ml--flags +ml--process +ml--mode +ml--minor
                     +ml--input +ml--coding +ml--clock +ml--agenda +ml--misc +ml--position))
   (unless (compiled-function-p (symbol-function function))
     (byte-compile function)))
