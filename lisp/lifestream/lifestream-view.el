@@ -464,17 +464,31 @@ VISITED means that the document was only visited."
           (setq last heading)))
       (lifestream--insert-document doc))))
 
+(defvar-local lifestream--shown nil
+  "What the buffer shows, as returned by `lifestream--contents'.")
+
+(defun lifestream--contents ()
+  "Return what to show, a list (DAY PAST FUTURE).
+DAY is today, as headings depend on it."
+  (list (time-to-days nil) (lifestream--past) (lifestream--future)))
+
 (defun lifestream--refresh (&optional reset)
   "Redraw the stream, keeping point on the same document.
 If RESET is non-nil, move to the present instead."
   (lifestream--flush-quietly)
+  (lifestream--draw (lifestream--contents) reset))
+
+(defun lifestream--draw (contents reset)
+  "Show CONTENTS, as returned by `lifestream--contents'.
+RESET is as in `lifestream--refresh'."
+  (setq lifestream--shown contents)
   (let* ((inhibit-read-only t)
          (old (and (not reset) (get-text-property (point) 'lifestream-document)))
          (old-line (line-number-at-pos))
          (empty (bobp))
-         (docs (lifestream--past))
+         (docs (nth 1 contents))
          (more (> (length docs) lifestream--limit))
-         (future (lifestream--future))
+         (future (nth 2 contents))
          present)
     (erase-buffer)
     (when future
@@ -501,6 +515,65 @@ If RESET is non-nil, move to the present instead."
         (recenter (/ (window-body-height) 3))))
      (t (goto-char (point-min))
         (forward-line (1- old-line))))))
+
+;;;; Live updates
+
+(defvar lifestream--refresh-timer nil
+  "Timer that looks for new documents while there are streams.")
+(defvar lifestream--refresh-soon-timer nil
+  "Timer to update the streams once.")
+
+(defun lifestream--update-window (window)
+  "Show new documents in the stream in WINDOW, if there are any.
+Keep the same document at the same place in the window, but if it is the
+latest one, go on to what is the latest one now."
+  (with-selected-window window
+    (unless (or (region-active-p) (lifestream--until))
+      (let* ((contents (lifestream--contents))
+             (doc (get-text-property (point) 'lifestream-document))
+             (latest (and doc (lifestream--same-document-p
+                               doc (car (nth 1 lifestream--shown)))))
+             (column (current-column))
+             (line (count-screen-lines (window-start) (line-beginning-position))))
+        (unless (equal contents lifestream--shown)
+          (lifestream--draw contents nil)
+          (when (and latest (nth 1 contents))
+            (lifestream--goto-document (car (nth 1 contents))))
+          (move-to-column column)
+          (recenter (min line (1- (window-body-height)))))))))
+
+(defun lifestream--update ()
+  "Show new documents in all visible streams."
+  (when (and lifestream-auto-refresh (not (active-minibuffer-window)))
+    (lifestream--flush-quietly)
+    (dolist (frame (frame-list))
+      (when (eq t (frame-visible-p frame))
+        (dolist (window (window-list frame 'no-minibuffer))
+          (when (with-current-buffer (window-buffer window)
+                  (derived-mode-p 'lifestream-view-mode))
+            (with-demoted-errors "Lifestream: %S"
+              (lifestream--update-window window))))))))
+
+(defun lifestream--update-soon (&rest _)
+  "Show new documents as soon as Emacs is idle."
+  (when (and lifestream-auto-refresh
+             (not (memq lifestream--refresh-soon-timer timer-idle-list)))
+    (setq lifestream--refresh-soon-timer
+          (run-with-idle-timer 0.2 nil #'lifestream--update))))
+
+(defun lifestream--update-regularly ()
+  "Show new documents, unless the user is typing.
+If there are no streams any more, stop the timer."
+  (cond ((not (cl-some (lambda (buffer)
+                         (with-current-buffer buffer
+                           (derived-mode-p 'lifestream-view-mode)))
+                       (buffer-list)))
+         (cancel-timer lifestream--refresh-timer)
+         (setq lifestream--refresh-timer nil))
+        ((time-less-p 1 (or (current-idle-time) 0))
+         (lifestream--update))))
+
+(add-hook 'lifestream--flushed-hook #'lifestream--update-soon)
 
 (defun lifestream--revert (&rest _)
   "Redraw the stream, computing the future again."
@@ -568,6 +641,13 @@ If RESET is non-nil, move to the present instead."
         header-line-format '(:eval (lifestream--header-line)))
   (setq-local revert-buffer-function #'lifestream--revert
               bookmark-make-record-function #'lifestream--make-bookmark)
+  ;; What happened while the buffer was not visible.
+  (add-hook 'window-buffer-change-functions #'lifestream--update-soon nil t)
+  (unless lifestream--refresh-timer
+    (setq lifestream--refresh-timer
+          (run-with-timer lifestream-auto-refresh-seconds
+                          lifestream-auto-refresh-seconds
+                          #'lifestream--update-regularly)))
   (hl-line-mode 1))
 
 (defun lifestream--show (buffer-name directory &optional filter around)

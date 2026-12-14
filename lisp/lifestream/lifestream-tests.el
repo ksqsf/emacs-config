@@ -1440,13 +1440,15 @@
                                            :file file :title title))))
            (today (current-time))
            (yesterday (time-subtract nil 86400)))
-      (make-directory (expand-file-name "p/.git" dir) t)
+      ;; A project, so that files in its subdirectories belong together.
+      (make-directory (concat p "src") t)
+      (lifestream-tests--git p "init" "-q")
       (lifestream-mode 1)
       (lifestream-git-mode 1)
-      (funcall add (funcall at -1 10) "save" "file" (concat p "a.el") "a.el")
+      (funcall add (funcall at -1 10) "save" "file" (concat p "src/a.el") "a.el")
       (funcall add (funcall at -1 11) "done" "done" (concat p "t.org") "Task" "org:1")
       ;; Looked at again today, which is not work.
-      (funcall add (funcall at 0 0) "visit" "file" (concat p "a.el") "a.el")
+      (funcall add (funcall at 0 0) "visit" "file" (concat p "src/a.el") "a.el")
       (funcall add (funcall at -1 12) "input" "agent" p "claude · Fix · it" "terminal:claude:1")
       (funcall add (funcall at -1 13) "input" "agent" p "pi · p · 0123abcd" "terminal:pi:2")
       (funcall add (funcall at -1 14) "send" "mail" "(sent)" "Hi → Ann" "gnus:1")
@@ -1466,7 +1468,7 @@
                               "- DONE [[file:" (abbreviate-file-name p) "t.org][Task]]\n"
                               "- Commit\n"
                               "- Agents: Fix · it (claude); 1 unnamed\n"
-                              "- Files: [[file:" (abbreviate-file-name p) "a.el][a.el]]\n"
+                              "- Files: [[file:" (abbreviate-file-name p) "src/a.el][a.el]]\n"
                               "** Other\n- Mail sent: Hi → Ann\n")))
             (setq text (string-replace
                         (concat "[[file:" (abbreviate-file-name p) "t.org][Task]]")
@@ -1516,6 +1518,54 @@
           (should (equal (format-time-string "%F")
                          (funcall day "20261210T022711--x__work.org"))))
       (delete-directory dir t))))
+
+(ert-deftest lifestream-live-updates ()
+  (lifestream-tests--with-env
+    (let ((file (lambda (name) (expand-file-name name dir)))
+          (line (lambda () (buffer-substring (line-beginning-position) (line-end-position))))
+          (draws 0))
+      (lifestream-mode 1)
+      (lifestream-tests--save (funcall file "a.txt"))
+      (lifestream-tests--save (funcall file "b.txt"))
+      (lifestream)
+      (cl-letf* ((draw (symbol-function 'lifestream--draw))
+                 ((symbol-function 'lifestream--draw)
+                  (lambda (&rest args) (cl-incf draws) (apply draw args))))
+        ;; Nothing new: do not redraw.
+        (lifestream--update)
+        (should (= draws 0))
+        ;; Point is on the latest document, and follows.
+        (should (string-search "b.txt" (funcall line)))
+        (lifestream-tests--save (funcall file "c.txt"))
+        (lifestream--update)
+        (should (= draws 1))
+        (should (string-search "c.txt" (funcall line)))
+        ;; On another one, it stays there.
+        (forward-line 2)
+        (should (string-search "a.txt" (funcall line)))
+        (lifestream-tests--save (funcall file "d.txt"))
+        (lifestream--update)
+        (should (string-search "a.txt" (funcall line)))
+        (should (string-search "d.txt" (buffer-string)))
+        ;; Also if another window is selected.
+        (let ((window (selected-window)))
+          (select-window (split-window))
+          (switch-to-buffer "*scratch*")
+          (lifestream-tests--save (funcall file "e.txt"))
+          (lifestream--update)
+          (should (equal (buffer-name) "*scratch*"))
+          (with-selected-window window
+            (should (string-search "e.txt" (buffer-string)))
+            (should (string-search "a.txt" (funcall line))))
+          (delete-window)
+          (select-window window))
+        ;; The past does not change, and it can be turned off.
+        (setq draws 0)
+        (lifestream-tests--save (funcall file "f.txt"))
+        (let ((lifestream-auto-refresh nil)) (lifestream--update))
+        (setq lifestream--as-of (- (float-time) 1000))
+        (lifestream--update)
+        (should (= draws 0))))))
 
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

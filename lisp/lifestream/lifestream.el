@@ -141,6 +141,18 @@ Remote files, and files in `temporary-file-directory', are never
 recorded."
   :type '(repeat (choice regexp function)))
 
+(defcustom lifestream-auto-refresh t
+  "Whether streams that are visible are kept up to date.
+They are redrawn when something new was recorded, and every
+`lifestream-auto-refresh-seconds' if a provider lists something new.
+Streams of the past are left alone."
+  :type 'boolean)
+
+(defcustom lifestream-auto-refresh-seconds 30
+  "How often to look for new documents that are not recorded by Emacs.
+These are commits, for example.  It takes effect in new streams."
+  :type 'natnum)
+
 (defcustom lifestream-page-size 200
   "Number of documents `lifestream' shows at a time."
   :type 'natnum)
@@ -704,6 +716,9 @@ If SUBJECT is nil, do nothing."
       (setq lifestream--flush-timer
             (run-with-idle-timer 2 nil #'lifestream--flush-quietly)))))
 
+(defvar lifestream--flushed-hook nil
+  "Hook run after events were written to the database.")
+
 (defun lifestream--flush ()
   "Write queued events to the database.
 If the database is locked, signal an error and keep the queue."
@@ -720,7 +735,8 @@ If the database is locked, signal an error and keep the queue."
                              (lifestream--subject-key (nth 2 event))
                              (error-message-string err)))))))
       (setq lifestream--queue
-            (cl-set-difference lifestream--queue events :test #'eq)))))
+            (cl-set-difference lifestream--queue events :test #'eq)))
+    (run-hooks 'lifestream--flushed-hook)))
 
 (defun lifestream--flush-quietly ()
   "Like `lifestream--flush', but report errors as messages."
