@@ -43,6 +43,11 @@
           (lifestream--started-providers nil)
           (lifestream--providers (copy-sequence lifestream--providers))
           (make-backup-files nil)
+          ;; Do not find the user's agent sessions.
+          (process-environment
+           (append (mapcar (lambda (variable) (concat variable "=" dir "none"))
+                           '("CLAUDE_CONFIG_DIR" "CODEX_HOME" "PI_CODING_AGENT_DIR"))
+                   process-environment))
           ;; Do not add test projects to the user's list.
           (project-list-file (expand-file-name "projects" dir))
           (project--list 'unset))
@@ -261,10 +266,97 @@
               (lifestream-record 'terminal "input" (lifestream-terminal--describe))
               (should (= 2 (length (lifestream-tests--docs))))))
         (kill-buffer buffer))
-      (let ((lifestream-terminal-function (lambda () 'new)) kill-ring
-            (inhibit-message t) interprogram-cut-function)
-        (should (eq 'new (lifestream-terminal--open "claude:abc" dir)))
-        (should (equal "claude --resume abc" (car kill-ring)))))))
+      (let* ((new (generate-new-buffer "new"))
+             (lifestream-terminal-function (lambda () new))
+             (inhibit-message t))
+        (unwind-protect
+            (progn
+              (with-current-buffer new (setq major-mode 'shell-mode))
+              (should (eq new (lifestream-terminal--open "claude:abc" dir)))
+              (should (equal "claude --resume abc"
+                             (with-current-buffer new (buffer-string)))))
+          (kill-buffer new))))))
+
+(defun lifestream-tests--log (file lines age)
+  "Write LINES to the agent log FILE, last written AGE seconds ago."
+  (make-directory (file-name-directory file) t)
+  (let ((coding-system-for-write 'utf-8-unix))
+    (write-region (mapconcat #'json-serialize lines "\n") nil file))
+  (set-file-times file (- (float-time) age)))
+
+(ert-deftest lifestream-agent-sessions ()
+  (lifestream-tests--with-env
+    (let* ((process-environment
+            (append (list (concat "CLAUDE_CONFIG_DIR=" dir "claude")
+                          (concat "CODEX_HOME=" dir "codex")
+                          (concat "PI_CODING_AGENT_DIR=" dir "pi"))
+                    process-environment))
+           (work (expand-file-name "论文" dir))
+           (id (lambda (n) (format "%08d-0000-0000-0000-000000000000" n)))
+           (time (lambda (age) (format-time-string "%FT%T.000Z" (- (float-time) age) t)))
+           (shown (lambda () (mapcar (lambda (doc) (list (nth 1 doc) (nth 6 doc)))
+                                     (lifestream--past))))
+           (lifestream--visits t) (lifestream--limit 20))
+      (make-directory work)
+      (lifestream-tests--log
+       (format "%sclaude/projects/x/%s.jsonl" dir (funcall id 1))
+       `((:type "mode") (:type "user" :cwd ,work :timestamp ,(funcall time 9000))
+         (:type "ai-title" :aiTitle "Old") (:type "ai-title" :aiTitle "标题"))
+       100)
+      ;; This belongs to the session, and is not one.
+      (lifestream-tests--log
+       (format "%sclaude/projects/x/%s/subagents/agent-a.jsonl" dir (funcall id 1))
+       `((:cwd ,work :timestamp ,(funcall time 50))) 50)
+      (cl-loop for (n source) in '((2 "cli") (3 (:subagent "review")))
+               do (lifestream-tests--log
+                   (format "%scodex/sessions/2026/12/01/rollout-2026-12-01T00-00-00-%s.jsonl"
+                           dir (funcall id n))
+                   `((:timestamp ,(funcall time 8000) :type "session_meta"
+                      :payload (:cwd ,work :source ,source)))
+                   200))
+      (lifestream-tests--log
+       (format "%spi/sessions/--x--/2026-12-01T00-00-00-000Z_%s.jsonl" dir
+               (funcall id 4))
+       `((:type "session" :timestamp ,(funcall time 400) :cwd "/gone/away")) 300)
+      (lifestream-mode 1)
+      (lifestream-terminal-mode 1)
+      (let ((claude (concat "terminal:claude:" (funcall id 1)))
+            (codex (concat "terminal:codex:" (funcall id 2)))
+            (pi (concat "terminal:pi:" (funcall id 4))))
+        (should (equal (funcall shown) `((,claude 1) (,codex 1) (,pi 1))))
+        (should (equal "claude · 论文 · 00000001" (nth 4 (car (lifestream--past)))))
+        (let ((lifestream-agent-titles t))
+          (should (equal "claude · 标题" (nth 4 (car (lifestream--past))))))
+        (should (equal "/gone/away/" (nth 3 (nth 2 (lifestream--past)))))
+        ;; In the past, the others were not there yet.
+        (let ((lifestream--as-of (- (float-time) 8500)))
+          (should (equal (funcall shown) `((,claude 1)))))
+        (let ((lifestream--directory (file-name-as-directory work)))
+          (should (equal (funcall shown) `((,claude 1) (,codex 1)))))
+        (let ((lifestream-exclude '("^/gone/")))
+          (should (equal (funcall shown) `((,claude 1) (,codex 1)))))
+        ;; Recorded events and logs are the same session.
+        (let ((subject (let ((default-directory (file-name-as-directory work)))
+                         (lifestream--subject
+                          (lifestream--provider 'terminal)
+                          (lifestream-terminal--agent-document
+                           "codex" (funcall id 2) nil)))))
+          (setq lifestream--queue
+                (list (list (- (float-time) 250) "input" subject)
+                      (list (- (float-time) 251) "input" subject)))
+          (lifestream--flush)
+          (should (equal (mapcar #'car (funcall shown)) (list claude codex pi)))
+          (should (car (nth 1 (lifestream--past))))
+          (setq lifestream--queue (list (list (- (float-time) 1) "input" subject)))
+          (lifestream--flush)
+          (should (equal (mapcar #'car (funcall shown)) (list codex claude pi))))
+        ;; Which one is running?
+        (should (equal (funcall id 2) (lifestream-agent-logs-running
+                                       "codex" work (- (float-time) 1000))))
+        (should-not (lifestream-agent-logs-running "codex" work (float-time)))
+        (should-not (lifestream-agent-logs-running "codex" dir 0))
+        (should (equal "pi --session abc"
+                       (lifestream-agent-logs-resume-command "pi" "abc")))))))
 
 (defvar lifestream-tests--hook nil)
 

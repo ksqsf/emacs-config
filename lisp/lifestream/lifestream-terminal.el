@@ -22,15 +22,19 @@
 
 ;; `lifestream-terminal-mode' adds terminals (shell, eshell, term, vterm,
 ;; eat, ghostel...), one document per project, and coding agents that run in
-;; them, such as Claude Code.  Claude Code gets one document per session,
-;; other agents one per project.
+;; them, such as Claude Code.
 ;;
 ;; An event is recorded when you press RET.  What you typed and what was
 ;; printed are never stored.
+;;
+;; Agents that keep logs, see `lifestream-agent-logs', get one document per
+;; session.  All their sessions are shown, also those from before or outside
+;; of Emacs.  Other agents get one document per project.
 
 ;;; Code:
 
 (require 'lifestream)
+(require 'lifestream-agent-logs)
 
 (defcustom lifestream-terminal-modes
   '(shell-mode eshell-mode term-mode vterm-mode eat-mode ghostel-mode
@@ -98,27 +102,78 @@ working; sessions are then identified by project."
                  (stringp (alist-get 'sessionId data)))
         (cons (alist-get 'sessionId data) (alist-get 'name data))))))
 
+(defun lifestream-terminal--session (program pid attributes)
+  "Return (ID . NAME) of the session of PROGRAM in process PID, or nil.
+ATTRIBUTES are those of the process."
+  (or (and (equal program "claude")
+           (lifestream-terminal--claude-session pid))
+      (when-let* ((id (lifestream-agent-logs-running
+                       program
+                       (or (file-symlink-p (format "/proc/%d/cwd" pid))
+                           (expand-file-name default-directory))
+                       (float-time (alist-get 'start attributes)))))
+        (list id))))
+
 (defun lifestream-terminal--describe ()
   "Describe the terminal in the current buffer, or the agent running in it.
 IDs have the form PROGRAM:SESSION, or \"shell:DIRECTORY\"."
   (when (and (derived-mode-p lifestream-terminal-modes)
              (not (file-remote-p default-directory)))
     (let* ((pid (lifestream-terminal--foreground-process))
-           (agent (and pid (lifestream-terminal--agent
-                            (process-attributes pid)))))
+           (attributes (and pid (process-attributes pid)))
+           (agent (and pid (lifestream-terminal--agent attributes))))
       (if agent
-          (pcase-let* ((`(,session . ,name)
-                        (and (equal agent "claude")
-                             (lifestream-terminal--claude-session pid)))
-                       (document (lifestream-agent-document
-                                  agent session name)))
-            (plist-put document :id
-                       (concat agent ":" (plist-get document :id))))
+          (pcase-let ((`(,session . ,name)
+                       (lifestream-terminal--session agent pid attributes)))
+            ;; A new session may have no log yet.  It will have one soon.
+            (when (or session (null (lifestream-agent-logs--files agent)))
+              (lifestream-terminal--agent-document agent session name)))
         (let ((root (lifestream-project-directory)))
           (list :id (concat "shell:" root)
                 :file root
                 :title (concat "terminal · " (file-name-nondirectory
                                               (directory-file-name root)))))))))
+
+(defun lifestream-terminal--agent-document (program session name)
+  "Describe the SESSION of the agent PROGRAM in `default-directory'.
+NAME is its title; both may be nil."
+  (let ((document (lifestream-agent-document program session name)))
+    (plist-put document :id (concat program ":" (plist-get document :id)))))
+
+(defun lifestream-terminal--past (end limit directory)
+  "Return the last LIMIT agent sessions before END, in DIRECTORY if non-nil."
+  (let ((elsewhere (make-hash-table :test #'equal)) sessions)
+    ;; These run the same agents, with the same sessions.
+    (pcase-dolist (`(,key) (sqlite-select
+                            (lifestream--db)
+                            "SELECT key FROM documents
+                             WHERE key LIKE 'agent-shell:%'"))
+      (puthash (string-remove-prefix "agent-shell:" key) t elsewhere))
+    (pcase-dolist (`(,program . ,_) lifestream-agent-logs)
+      (dolist (session (lifestream-agent-logs-sessions program))
+        (when (and (<= (lifestream-agent-session-start session) end)
+                   (or (not directory)
+                       (string-prefix-p
+                        directory (lifestream-agent-session-directory session)))
+                   (not (gethash (lifestream-agent-session-id session) elsewhere)))
+          ;; What happened between start and end is not known.
+          (push (cons (if (<= (lifestream-agent-session-end session) end)
+                          (lifestream-agent-session-end session)
+                        (lifestream-agent-session-start session))
+                      session)
+                sessions))))
+    (mapcar (pcase-lambda (`(,time . ,session))
+              (let* ((directory (lifestream-agent-session-directory session))
+                     ;; If it is gone, do not look for its project.
+                     (project-find-functions (and (file-directory-p directory)
+                                                  project-find-functions))
+                     (default-directory directory))
+                (append (list :time time :recorded t)
+                        (lifestream-terminal--agent-document
+                         (lifestream-agent-session-program session)
+                         (lifestream-agent-session-id session)
+                         (lifestream-agent-logs-title session)))))
+            (take limit (sort sessions (lambda (a b) (> (car a) (car b))))))))
 
 (defun lifestream-terminal--input ()
   "Describe the terminal in the current buffer if RET was pressed.
@@ -126,25 +181,36 @@ Keys are the only thing that all terminal packages have in common."
   (when (memq last-command-event '(?\r return))
     (lifestream-terminal--describe)))
 
+(defun lifestream-terminal--type (buffer command)
+  "Type COMMAND in the terminal BUFFER, without running it."
+  (with-current-buffer buffer
+    (if (derived-mode-p 'comint-mode)
+        (progn (goto-char (point-max))
+               (insert command))
+      (when-let* ((process (get-buffer-process buffer)))
+        (process-send-string process command)))))
+
 (defun lifestream-terminal--open (id directory)
   "Return the buffer of the terminal or agent with ID.
-If there is none, start a terminal in DIRECTORY.  For a Claude Code
-session, also put the command that resumes it in the kill ring."
+If there is none, start a terminal in DIRECTORY.  For an agent whose
+sessions can be resumed, also type the command to do so."
   (or (cl-find-if (lambda (buffer)
                     (with-current-buffer buffer
                       (equal id (plist-get
                                  (ignore-errors (lifestream-terminal--describe))
                                  :id))))
                   (buffer-list))
-      (let ((default-directory directory))
+      (let ((default-directory directory)
+            (command (and (string-match "\\`\\([^:]+\\):\\([^/].*\\)" id)
+                          (lifestream-agent-logs-resume-command
+                           (match-string 1 id) (match-string 2 id)))))
         (unless (file-directory-p directory)
           (user-error "No longer exists: %s" (abbreviate-file-name directory)))
-        (prog1 (funcall lifestream-terminal-function)
-          (when (string-match "\\`claude:\\([^/].*\\)" id)
-            (kill-new (concat "claude --resume "
-                              (shell-quote-argument (match-string 1 id))))
-            (message "This session is not open; yank to run: %s"
-                     (current-kill 0 t)))))))
+        (let ((buffer (funcall lifestream-terminal-function)))
+          (when (and command (bufferp buffer))
+            (lifestream-terminal--type buffer command)
+            (message "This session is not open; press RET to resume it"))
+          buffer))))
 
 ;;;###autoload (autoload 'lifestream-terminal-mode "lifestream-terminal" nil t)
 (lifestream-defprovider terminal
@@ -153,6 +219,7 @@ session, also put the command that resumes it in the kill ring."
   :glyph "❯"
   :events '((pre-command-hook "input" lifestream-terminal--input))
   :describe-buffer #'lifestream-terminal--describe
+  :past #'lifestream-terminal--past
   :open #'lifestream-terminal--open)
 
 (provide 'lifestream-terminal)

@@ -55,9 +55,9 @@ stream it is about.  BAR is a number to show as a bar, between 0 and 1."
 
 (defun lifestream-summary--events (docs since until)
   "Return the events of DOCS between SINCE and UNTIL.
-Each is a list (DOC TIME ACTION).  Documents that are not stored have one
-event, when they happened."
-  (let ((by-id (make-hash-table)) events)
+Each is a list (DOC TIME ACTION).  Documents without a stored event have
+one, at their time."
+  (let ((by-id (make-hash-table)) (seen (make-hash-table)) events)
     (dolist (doc docs)
       (if (car doc)
           (puthash (car doc) doc by-id)
@@ -68,7 +68,12 @@ event, when they happened."
                                    WHERE time >= ? AND time <= ?"
                                   (list (or since 0) until)))
       (when-let* ((doc (gethash id by-id)))
+        (puthash id t seen)
         (push (list doc time action) events)))
+    (maphash (lambda (id doc)
+               (unless (gethash id seen)
+                 (push (list doc (nth 5 doc) (nth 2 doc)) events)))
+             by-id)
     events))
 
 (defun lifestream-summary--project-root (doc cache)

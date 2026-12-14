@@ -246,7 +246,9 @@ The :past function is for sources that keep a history of their own, so
 that Lifestream need not.  It is called with a time, a number and a
 directory, and returns at least that many of the latest documents before
 the time, if there are so many.  If the directory is non-nil, only those
-in it are wanted.  They need :time, and are not stored either.
+in it are wanted.  They need :time, and are not stored either.  If
+:recorded is non-nil, the provider may also have recorded events of the
+same document, with the same :id; then both are shown as one.
 
 For example, this records the pages you read in EWW:
 
@@ -829,7 +831,8 @@ other than visits on the day of TIME."
   "Return the documents that providers list when called with ARGS.
 ACCESSOR returns the function of a provider to call.  The documents have
 the form that `lifestream--select' returns, but ID is nil, KEY is a cons
-\(PROVIDER . ID), and there are two more elements, ALL-DAY and OVERDUE."
+\(PROVIDER . ID), and there are two more elements, ALL-DAY and OVERDUE.
+If the document may also have been recorded, KEY is a string as usual."
   (cl-loop
    for provider in lifestream--providers
    for function = (funcall accessor provider)
@@ -837,7 +840,10 @@ the form that `lifestream--select' returns, but ID is nil, KEY is a cons
    append (condition-case err
               (mapcar (lambda (document)
                         (let ((subject (lifestream--subject provider document)))
-                          (list nil (cons provider (plist-get document :id))
+                          (list nil
+                                (if (plist-get document :recorded)
+                                    (plist-get subject :key)
+                                  (cons provider (plist-get document :id)))
                                 (plist-get subject :kind)
                                 (plist-get subject :file)
                                 (plist-get subject :title)
@@ -979,13 +985,48 @@ If LIMIT is nil, return all."
          (live (lifestream--list-live #'lifestream-provider-past
                                       time (or limit lifestream--live-limit)
                                       lifestream--directory)))
-    (when lifestream--around
-      (setq live (cl-remove-if (lambda (doc)
-                                 (< (nth 5 doc) (car lifestream--around)))
-                               live)))
+    (setq live
+          (let ((excluded (make-hash-table :test #'equal)))
+            (cl-remove-if
+             (lambda (doc)
+               (or (and lifestream--around
+                        (< (nth 5 doc) (car lifestream--around)))
+                   ;; Many documents share few places.
+                   (with-memoization (gethash (nth 3 doc) excluded)
+                     (and (lifestream--excluded-p (nth 3 doc)) t))))
+             live)))
     (if live
-        (sort (append live stored) (lambda (a b) (> (nth 5 a) (nth 5 b))))
+        (sort (lifestream--merge live stored)
+              (lambda (a b) (> (nth 5 a) (nth 5 b))))
       stored)))
+
+(defun lifestream--merge (live stored)
+  "Return the documents in LIVE and STORED, each of them once.
+A document in both is shown at its latest activity."
+  (let ((by-id (make-hash-table)) (seen (make-hash-table)) merged)
+    (dolist (doc stored) (puthash (car doc) doc by-id))
+    (dolist (doc live)
+      (pcase-let* ((`(,_ ,key ,_ ,_ ,_ ,time . ,_) doc)
+                   (id (and (stringp key)
+                            (caar (sqlite-select
+                                   (lifestream--db)
+                                   "SELECT id FROM documents WHERE key = ?"
+                                   (list key)))))
+                   (other (and id (gethash id by-id))))
+        (cond ((not id) (push doc merged))
+              ((and other (>= (nth 5 other) time)))
+              (t (puthash id t seen)
+                 (push (append (list id) (take 4 (cdr doc))
+                               (list time
+                                     ;; The number is that of the day.
+                                     (if (and other
+                                              (= (time-to-days time)
+                                                 (time-to-days (nth 5 other))))
+                                         (max 1 (nth 6 other))
+                                       1)))
+                       merged)))))
+    (nconc merged
+           (cl-remove-if (lambda (doc) (gethash (car doc) seen)) stored))))
 
 (defun lifestream--past ()
   "Return the past documents to show, latest first.
@@ -1131,10 +1172,11 @@ VISITED means that the document was only visited."
   (and a b
        (if (car a)
            (eql (car a) (car b))
-         ;; The same document can be in the future more than once.
          (and (null (car b))
               (equal (nth 1 a) (nth 1 b))
-              (equal (nth 5 a) (nth 5 b))))))
+              (or (stringp (nth 1 a))
+                  ;; The same document can be in the future more than once.
+                  (equal (nth 5 a) (nth 5 b)))))))
 
 (defun lifestream--insert-documents (docs heading-function)
   "Insert DOCS, grouped under the headings that HEADING-FUNCTION returns."
