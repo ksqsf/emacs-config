@@ -29,7 +29,7 @@
 
 ;;; Code:
 
-(require 'lifestream)
+(require 'lifestream-view)
 
 (defvar consult-buffer-sources)
 (defvar consult--buffer-display)

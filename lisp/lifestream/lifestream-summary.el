@@ -29,7 +29,7 @@
 
 ;;; Code:
 
-(require 'lifestream)
+(require 'lifestream-view)
 
 (declare-function org-link-make-string "ol" (link &optional description))
 

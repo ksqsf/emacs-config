@@ -10,6 +10,7 @@
 
 (require 'ert)
 (require 'lifestream)
+(require 'lifestream-view)
 (require 'lifestream-agent-shell)
 (require 'lifestream-denote)
 (require 'lifestream-elfeed)
