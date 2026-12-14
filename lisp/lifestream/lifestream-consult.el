@@ -56,7 +56,9 @@
       (puthash (expand-file-name file) t known))
     (cl-remove-if
      (lambda (doc)
-       (pcase-let ((`(,_ ,key ,kind ,file . ,_) doc))
+       (let ((key (lifestream-doc-key doc))
+             (kind (lifestream-doc-kind doc))
+             (file (lifestream-doc-file doc)))
          (or (member kind lifestream-consult-exclude-kinds)
              ;; Other documents can be in a file, but are not that file.
              (and (or (equal key file)
@@ -73,11 +75,13 @@
   (let ((seen (make-hash-table :test #'equal)))
     (mapcar
      (lambda (doc)
-       (pcase-let* ((`(,_ ,key ,kind ,file ,title . ,_) doc)
-                    (name (concat (lifestream--glyph kind key nil) " " title)))
+       (let ((name (concat (lifestream--glyph (lifestream-doc-kind doc)
+                                              (lifestream-doc-key doc) nil)
+                           " " (lifestream-doc-title doc))))
          ;; Consult finds the candidate by its text.
          (when (gethash name seen)
-           (setq name (format "%s (%s)" name (abbreviate-file-name file))))
+           (setq name (format "%s (%s)" name (abbreviate-file-name
+                                              (lifestream-doc-file doc)))))
          (let ((base name) (n 1))
            (while (gethash name seen)
              (setq name (format "%s <%d>" base (cl-incf n)))))
@@ -87,14 +91,14 @@
 
 (defun lifestream-consult--annotate (candidate)
   "Return the time, kind and place of CANDIDATE."
-  (pcase-let ((`(,_ ,_ ,kind ,file ,_ ,time . ,_)
-               (get-text-property 0 'lifestream-document candidate)))
+  (let* ((doc (get-text-property 0 'lifestream-document candidate))
+         (time (lifestream-doc-time doc)))
     (format "%s  [%s] %s"
             (format-time-string (if (= (time-to-days time) (time-to-days nil))
                                     " %H:%M" "%d %b")
                                 time)
-            kind
-            (abbreviate-file-name file))))
+            (lifestream-doc-kind doc)
+            (abbreviate-file-name (lifestream-doc-file doc)))))
 
 (defun lifestream-consult--open (candidate)
   "Open CANDIDATE."

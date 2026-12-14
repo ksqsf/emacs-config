@@ -59,9 +59,9 @@ Each is a list (DOC TIME ACTION).  Documents without a stored event have
 one, at their time."
   (let ((by-id (make-hash-table)) (seen (make-hash-table)) events)
     (dolist (doc docs)
-      (if (car doc)
-          (puthash (car doc) doc by-id)
-        (push (list doc (nth 5 doc) (nth 2 doc)) events)))
+      (if (lifestream-doc-id doc)
+          (puthash (lifestream-doc-id doc) doc by-id)
+        (push (list doc (lifestream-doc-time doc) (lifestream-doc-kind doc)) events)))
     (pcase-dolist (`(,id ,time ,action)
                    (sqlite-select (lifestream--db)
                                   "SELECT document, time, action FROM events
@@ -73,14 +73,14 @@ one, at their time."
         (push (list doc time action) events)))
     (maphash (lambda (id doc)
                (unless (gethash id seen)
-                 (push (list doc (nth 5 doc) (nth 2 doc)) events)))
+                 (push (list doc (lifestream-doc-time doc) (lifestream-doc-kind doc)) events)))
              by-id)
     events))
 
 (defun lifestream-summary--project-root (doc cache)
   "Return the root of the project of DOC, or its directory, or nil.
 CACHE is a hash table."
-  (let ((file (nth 3 doc)))
+  (let ((file (lifestream-doc-file doc)))
     (when (file-name-absolute-p file)
       (let ((default-directory (file-name-directory file)))
         (with-memoization (gethash default-directory cache)
@@ -117,7 +117,7 @@ events.  Those with most days, then most activity, come first."
 (defun lifestream-summary--identity (event)
   "Return a value that identifies the document of EVENT."
   (let ((doc (car event)))
-    (or (car doc) (cdr (nth 1 doc)))))
+    (or (lifestream-doc-id doc) (cdr (lifestream-doc-key doc)))))
 
 (defun lifestream-summary--count (number noun)
   "Return text for NUMBER of NOUN, with a plural s if needed."
@@ -177,7 +177,8 @@ FILTER and DIRECTORY are those of the stream."
              :filter (lifestream-summary--add-filter
                       filter (concat "kind:" (car group)))
              :directory directory))
-          (lifestream-summary--group events (lambda (event) (nth 2 (car event))))))
+          (lifestream-summary--group events (lambda (event)
+                                                 (lifestream-doc-kind (car event))))))
 
 (defun lifestream-summary--periods (events filter directory)
   "Return rows for the days, weeks or months of EVENTS, latest first.
@@ -231,21 +232,21 @@ FILTER and DIRECTORY are those of the stream."
 
 (defun lifestream-summary--doc-row (doc &optional detail)
   "Return a row for DOC with DETAIL."
-  (lifestream-summary--row :text (nth 4 doc) :detail detail :doc doc))
+  (lifestream-summary--row :text (lifestream-doc-title doc) :detail detail :doc doc))
 
 (defun lifestream-summary--finished (docs kind)
   "Return rows for those of DOCS that are of KIND."
   (cl-loop for doc in docs
-           when (equal kind (nth 2 doc))
+           when (equal kind (lifestream-doc-kind doc))
            collect (lifestream-summary--doc-row
-                    doc (format-time-string "%d %b" (nth 5 doc)))))
+                    doc (format-time-string "%d %b" (lifestream-doc-time doc)))))
 
 (defun lifestream-summary--active (docs events)
   "Return two lists of rows for DOCS: most active, and only visited.
 EVENTS are their events.  Leave out documents that are not stored, as they
 happen only once."
   (let ((by-id (make-hash-table)) active visited)
-    (dolist (doc docs) (when (car doc) (puthash (car doc) doc by-id)))
+    (dolist (doc docs) (when (lifestream-doc-id doc) (puthash (lifestream-doc-id doc) doc by-id)))
     (dolist (group (lifestream-summary--group events #'caar))
       (let ((doc (gethash (car group) by-id)))
         (if (> (nth 2 group) 0)
@@ -259,7 +260,7 @@ happen only once."
           (push doc visited))))
     (cons (nreverse active)
           (mapcar #'lifestream-summary--doc-row
-                  (sort visited (lambda (a b) (> (nth 5 a) (nth 5 b))))))))
+                  (sort visited (lambda (a b) (> (lifestream-doc-time a) (lifestream-doc-time b))))))))
 
 (defun lifestream-summary--compute ()
   "Summarize the stream that the variables of the current buffer describe.
@@ -413,8 +414,10 @@ Elsewhere, summarize the last week."
 
 (defun lifestream-summary--link (doc)
   "Return an Org link to DOC, or only its title if there is no way to link."
-  (pcase-let* ((`(,_ ,key ,_ ,file ,title . ,_) doc)
-               (`(,provider . ,id) (lifestream--parse-key key))
+  (pcase-let* ((file (lifestream-doc-file doc))
+               (title (lifestream-doc-title doc))
+               (`(,provider . ,id)
+                (lifestream--parse-key (lifestream-doc-key doc)))
                (link (and provider (lifestream-provider-link provider)))
                (target (if provider
                            (and link (funcall link id file))

@@ -775,6 +775,21 @@ stop recording for a while."
 
 ;;;; Viewer
 
+;; A list, so that rows of the database are documents as they are.
+(cl-defstruct (lifestream-doc (:type list)
+                              (:constructor lifestream--make-doc)
+                              (:copier lifestream--copy-doc))
+  "A document in a stream, at one time.
+
+ID is the number of the document in the database, or nil if it is not
+stored.  KEY is its key there.  If it is never recorded, KEY is a cons
+\(PROVIDER . ID) instead, where ID can be any object.
+
+COUNT is the number of events other than visits on the day of TIME.
+ALL-DAY and OVERDUE are only for the future; see
+`lifestream-defprovider'."
+  id key kind file title time (count 1) all-day overdue)
+
 (defvar-local lifestream--as-of nil
   "Show the stream as it was at this time, or now if nil.")
 (defvar-local lifestream--limit nil
@@ -794,9 +809,7 @@ If VISITS is nil, ignore visits.  If DIRECTORY is non-nil, return only
 documents in it; it must be absolute and end in a slash.  If SINCE is
 non-nil, ignore activity before that time.
 
-Each document is a list
-\(ID KEY KIND FILE TITLE TIME COUNT), where COUNT is the number of events
-other than visits on the day of TIME."
+They are of type `lifestream-doc'."
   (sqlite-select
    (lifestream--db)
    (format
@@ -818,7 +831,7 @@ other than visits on the day of TIME."
                           WHERE substr(file, 1, length(?)) = ?)"
       ""))
    `(,as-of ,(or since 0) ,@(and directory (list directory directory)) ,limit
-     ,(or since 0))))
+            ,(or since 0))))
 
 (defvar-local lifestream--future-days nil
   "Buffer-local value of `lifestream-future-days'.")
@@ -844,10 +857,7 @@ other than visits on the day of TIME."
 
 (defun lifestream--list-live (accessor &rest args)
   "Return the documents that providers list when called with ARGS.
-ACCESSOR returns the function of a provider to call.  The documents have
-the form that `lifestream--select' returns, but ID is nil, KEY is a cons
-\(PROVIDER . ID), and there are two more elements, ALL-DAY and OVERDUE.
-If the document may also have been recorded, KEY is a string as usual."
+ACCESSOR returns the function of a provider to call."
   (cl-loop
    for provider in lifestream--providers
    for function = (funcall accessor provider)
@@ -855,17 +865,16 @@ If the document may also have been recorded, KEY is a string as usual."
    append (condition-case err
               (mapcar (lambda (document)
                         (let ((subject (lifestream--subject provider document)))
-                          (list nil
-                                (if (plist-get document :recorded)
+                          (lifestream--make-doc
+                           :key (if (plist-get document :recorded)
                                     (plist-get subject :key)
                                   (cons provider (plist-get document :id)))
-                                (plist-get subject :kind)
-                                (plist-get subject :file)
-                                (plist-get subject :title)
-                                (plist-get document :time)
-                                1
-                                (plist-get document :all-day)
-                                (plist-get document :overdue))))
+                           :kind (plist-get subject :kind)
+                           :file (plist-get subject :file)
+                           :title (plist-get subject :title)
+                           :time (plist-get document :time)
+                           :all-day (plist-get document :all-day)
+                           :overdue (plist-get document :overdue))))
                       (apply function args))
             (error (message "Lifestream: %s: %s"
                             (lifestream-provider-name provider)
@@ -873,15 +882,13 @@ If the document may also have been recorded, KEY is a string as usual."
                    nil))))
 
 (defun lifestream--reminders (start end)
-  "Return the documents with a reminder between START and END.
-They have the form that `lifestream--list-live' returns, but have an ID."
-  (mapcar (lambda (row) (append row (list 1 nil nil)))
-          (sqlite-select
-           (lifestream--db)
-           "SELECT d.id, d.key, d.kind, d.file, d.title, e.time
-            FROM events e JOIN documents d ON d.id = e.document
-            WHERE e.action = 'reminder' AND e.time > ? AND e.time <= ?"
-           (list start end))))
+  "Return the documents with a reminder between START and END."
+  (sqlite-select
+   (lifestream--db)
+   "SELECT d.id, d.key, d.kind, d.file, d.title, e.time, 1
+    FROM events e JOIN documents d ON d.id = e.document
+    WHERE e.action = 'reminder' AND e.time > ? AND e.time <= ?"
+   (list start end)))
 
 (defconst lifestream--filter-keys '("kind" "in" "since" "until" "on")
   "Words that have a meaning before a colon in a filter.")
@@ -943,22 +950,22 @@ Signal a `user-error' if it means none."
   (let ((text (downcase value)))
     (pcase key
       ("kind" (let ((kinds (split-string text "," t)))
-                (lambda (doc) (member (nth 2 doc) kinds))))
+                (lambda (doc) (member (lifestream-doc-kind doc) kinds))))
       ("in" (lambda (doc) (string-search text (lifestream--place-text doc))))
       ("since" (let ((time (car (lifestream--parse-date text))))
-                 (lambda (doc) (>= (nth 5 doc) time))))
+                 (lambda (doc) (>= (lifestream-doc-time doc) time))))
       ("until" (let ((time (cdr (lifestream--parse-date text))))
-                 (lambda (doc) (<= (nth 5 doc) time))))
+                 (lambda (doc) (<= (lifestream-doc-time doc) time))))
       ("on" (pcase-let ((`(,start . ,end) (lifestream--parse-date text)))
-              (lambda (doc) (<= start (nth 5 doc) end))))
+              (lambda (doc) (<= start (lifestream-doc-time doc) end))))
       (_ (lambda (doc)
-           (or (string-search text (downcase (nth 4 doc)))
+           (or (string-search text (downcase (lifestream-doc-title doc)))
                (string-search text (lifestream--place-text doc))
-               (string-search text (nth 2 doc))))))))
+               (string-search text (lifestream-doc-kind doc))))))))
 
 (defun lifestream--place-text (doc)
   "Return the text to search for the place of DOC."
-  (let ((file (nth 3 doc)))
+  (let ((file (lifestream-doc-file doc)))
     (downcase (if (file-name-absolute-p file)
                   (concat file "\n" (abbreviate-file-name file))
                 file))))
@@ -1018,14 +1025,14 @@ If LIMIT is nil, return all."
             (cl-remove-if
              (lambda (doc)
                (or (and lifestream--around
-                        (< (nth 5 doc) (car lifestream--around)))
+                        (< (lifestream-doc-time doc) (car lifestream--around)))
                    ;; Many documents share few places.
-                   (with-memoization (gethash (nth 3 doc) excluded)
-                     (and (lifestream--excluded-p (nth 3 doc)) t))))
+                   (with-memoization (gethash (lifestream-doc-file doc) excluded)
+                     (and (lifestream--excluded-p (lifestream-doc-file doc)) t))))
              live)))
     (if live
         (sort (lifestream--merge live stored)
-              (lambda (a b) (> (nth 5 a) (nth 5 b))))
+              (lambda (a b) (> (lifestream-doc-time a) (lifestream-doc-time b))))
       stored)))
 
 (defun lifestream--merge (live stored)
@@ -1033,32 +1040,33 @@ If LIMIT is nil, return all."
 A document in both is shown at its latest activity, with the title from
 LIVE."
   (let ((by-id (make-hash-table)) (seen (make-hash-table)) merged)
-    (dolist (doc stored) (puthash (car doc) doc by-id))
+    (dolist (doc stored) (puthash (lifestream-doc-id doc) doc by-id))
     (dolist (doc live)
-      (pcase-let* ((`(,_ ,key ,_ ,_ ,_ ,time . ,_) doc)
-                   (id (and (stringp key)
-                            (caar (sqlite-select
-                                   (lifestream--db)
-                                   "SELECT id FROM documents WHERE key = ?"
-                                   (list key)))))
-                   (other (and id (gethash id by-id))))
-        (cond ((not id) (push doc merged))
-              ((and other (>= (nth 5 other) time))
-               (puthash id t seen)
-               (push (append (take 4 other) (list (nth 4 doc)) (nthcdr 5 other))
-                     merged))
-              (t (puthash id t seen)
-                 (push (append (list id) (take 4 (cdr doc))
-                               (list time
-                                     ;; The number is that of the day.
-                                     (if (and other
-                                              (= (time-to-days time)
-                                                 (time-to-days (nth 5 other))))
-                                         (max 1 (nth 6 other))
-                                       1)))
-                       merged)))))
+      (let* ((key (lifestream-doc-key doc))
+             (id (and (stringp key)
+                      (caar (sqlite-select
+                             (lifestream--db)
+                             "SELECT id FROM documents WHERE key = ?"
+                             (list key)))))
+             (other (and id (gethash id by-id)))
+             (new (lifestream--copy-doc doc)))
+        (when id
+          (puthash id t seen)
+          (setf (lifestream-doc-id new) id))
+        (when other
+          (let ((time (lifestream-doc-time doc))
+                (other-time (lifestream-doc-time other)))
+            ;; The count is that of the day.
+            (when (= (time-to-days time) (time-to-days other-time))
+              (setf (lifestream-doc-count new)
+                    (max 1 (lifestream-doc-count other))))
+            (when (>= other-time time)
+              (setq new (lifestream--copy-doc other))
+              (setf (lifestream-doc-title new) (lifestream-doc-title doc)))))
+        (push new merged)))
     (nconc merged
-           (cl-remove-if (lambda (doc) (gethash (car doc) seen)) stored))))
+           (cl-remove-if (lambda (doc) (gethash (lifestream-doc-id doc) seen))
+                         stored))))
 
 (defun lifestream--past ()
   "Return the past documents to show, latest first.
@@ -1108,32 +1116,32 @@ Return one more than `lifestream--limit' if there are more."
                          (lifestream--day-start (1+ lifestream--future-days))))))
       (sort (cl-remove-if-not
              (lambda (doc)
-               (and (or (nth 8 doc)
-                        (>= (nth 5 doc) (if (nth 7 doc) today now)))
+               (and (or (lifestream-doc-overdue doc)
+                        (>= (lifestream-doc-time doc) (if (lifestream-doc-all-day doc) today now)))
                     (or (not lifestream--directory)
-                        (string-prefix-p lifestream--directory (nth 3 doc)))
+                        (string-prefix-p lifestream--directory (lifestream-doc-file doc)))
                     (funcall predicate doc)))
              (append (lifestream--reminders
                       now (lifestream--day-start (1+ lifestream--future-days)))
                      (cdr lifestream--future-cache)))
             (lambda (a b)
-              (if (eq (not (nth 8 a)) (not (nth 8 b)))
-                  (> (nth 5 a) (nth 5 b))
-                (nth 8 b)))))))
+              (if (eq (not (lifestream-doc-overdue a)) (not (lifestream-doc-overdue b)))
+                  (> (lifestream-doc-time a) (lifestream-doc-time b))
+                (lifestream-doc-overdue b)))))))
 
 (defun lifestream--future-heading (doc)
   "Return the heading for DOC, as returned by `lifestream--future'."
-  (let* ((time (nth 5 doc))
+  (let* ((time (lifestream-doc-time doc))
          (days (- (time-to-days time) (time-to-days nil)))
          (date (format-time-string "%a %d %b" time)))
-    (cond ((nth 8 doc) "Overdue")
+    (cond ((lifestream-doc-overdue doc) "Overdue")
           ((= days 0) (concat "Later today · " date))
           ((= days 1) (concat "Tomorrow · " date))
           (t (format "%s · in %d days" date days)))))
 
 (defun lifestream--day-heading (doc)
   "Return the heading for DOC, as returned by `lifestream--select'."
-  (let* ((time (nth 5 doc))
+  (let* ((time (lifestream-doc-time doc))
          (days (- (time-to-days nil) (time-to-days time)))
          (date (format-time-string
                 (if (equal (format-time-string "%Y" time)
@@ -1156,10 +1164,17 @@ VISITED means that the document was only visited."
 
 (defun lifestream--insert-document (doc)
   "Insert a line for DOC, as returned by `lifestream--select'."
-  (pcase-let* ((`(,id ,key ,kind ,file ,title ,time ,count . ,rest) doc)
-               (`(,all-day ,overdue) rest)
-               (start (point))
-               (visited (zerop count)))
+  (let* ((id (lifestream-doc-id doc))
+         (key (lifestream-doc-key doc))
+         (kind (lifestream-doc-kind doc))
+         (file (lifestream-doc-file doc))
+         (title (lifestream-doc-title doc))
+         (time (lifestream-doc-time doc))
+         (count (lifestream-doc-count doc))
+         (all-day (lifestream-doc-all-day doc))
+         (overdue (lifestream-doc-overdue doc))
+         (start (point))
+         (visited (zerop count)))
     (insert "  " (propertize (cond ((not all-day) (format-time-string "%H:%M" time))
                                    (overdue (format "%4dd"
                                                     (- (time-to-days time)
@@ -1203,20 +1218,20 @@ VISITED means that the document was only visited."
 
 (defun lifestream--reminder-p (doc)
   "Return non-nil if DOC is a reminder that is still in the future."
-  (and (car doc) (> (nth 5 doc) (float-time))))
+  (and (lifestream-doc-id doc) (> (lifestream-doc-time doc) (float-time))))
 
 (defun lifestream--same-document-p (a b)
   "Return non-nil if A and B are lines for the same document."
   (and a b
-       (if (car a)
-           (and (eql (car a) (car b))
+       (if (lifestream-doc-id a)
+           (and (eql (lifestream-doc-id a) (lifestream-doc-id b))
                 ;; A document can be in the past and have a reminder.
                 (eq (lifestream--reminder-p a) (lifestream--reminder-p b)))
-         (and (null (car b))
-              (equal (nth 1 a) (nth 1 b))
-              (or (stringp (nth 1 a))
+         (and (null (lifestream-doc-id b))
+              (equal (lifestream-doc-key a) (lifestream-doc-key b))
+              (or (stringp (lifestream-doc-key a))
                   ;; The same document can be in the future more than once.
-                  (equal (nth 5 a) (nth 5 b)))))))
+                  (equal (lifestream-doc-time a) (lifestream-doc-time b)))))))
 
 (defun lifestream--insert-documents (docs heading-function)
   "Insert DOCS, grouped under the headings that HEADING-FUNCTION returns."
@@ -1363,7 +1378,7 @@ any project, ask for one."
   (let* ((default-directory
           ;; In the stream, the document at point says which project.
           (or (when-let* (((derived-mode-p 'lifestream-view-mode))
-                          (file (nth 3 (get-text-property
+                          (file (lifestream-doc-file (get-text-property
                                         (point) 'lifestream-document)))
                           ((file-name-absolute-p file))
                           (directory (file-name-directory file))
@@ -1547,7 +1562,7 @@ It is an ordinary bookmark.  Dates like 7d stay relative."
 (defun lifestream--time-at-point ()
   "Return the time of the line at point, or signal an error."
   (or (get-text-property (point) 'lifestream-time)
-      (nth 5 (lifestream--document-at-point))))
+      (lifestream-doc-time (lifestream--document-at-point))))
 
 (defun lifestream-around (time)
   "Show everything that was going on around TIME.
@@ -1636,7 +1651,9 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
   (pcase-let* ((inhibit-read-only t)
                (line (line-number-at-pos))
                (doc lifestream--history-document)
-               (`(,id ,_ ,_ ,file ,title . ,_) doc)
+               (id (lifestream-doc-id doc))
+               (file (lifestream-doc-file doc))
+               (title (lifestream-doc-title doc))
                (events (sqlite-select
                         (lifestream--db)
                         "SELECT time, action FROM events WHERE document = ?
@@ -1655,7 +1672,7 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
                         'face 'lifestream-detail)
             "\n")
     (pcase-dolist (`(,start ,end ,action ,count) (lifestream--group-events events))
-      (let ((heading (lifestream--day-heading (list nil nil nil nil nil start))))
+      (let ((heading (lifestream--day-heading (lifestream--make-doc :time start))))
         (unless (equal heading day)
           (insert "\n" (propertize heading 'face 'lifestream-day) "\n")
           (setq day heading)))
@@ -1674,7 +1691,7 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
   "Show everything recorded about the document at point."
   (interactive nil lifestream-view-mode)
   (let ((doc (lifestream--document-at-point)))
-    (unless (car doc)
+    (unless (lifestream-doc-id doc)
       (user-error "Lifestream does not store this, so there is no history"))
     (pop-to-buffer "*lifestream: history*")
     (lifestream-history-mode)
@@ -1697,8 +1714,9 @@ This works while `lifestream-mode' is on."
 
 (defun lifestream--current-file (doc)
   "Return the current file name of DOC."
-  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) doc)
-               (`(,provider . ,id) (lifestream--parse-key key))
+  (pcase-let* ((file (lifestream-doc-file doc))
+               (`(,provider . ,id)
+                (lifestream--parse-key (lifestream-doc-key doc)))
                (locate (and provider (lifestream-provider-locate provider))))
     (cond ((file-exists-p file) file)
           ((and locate (funcall locate id)))
@@ -1706,8 +1724,9 @@ This works while `lifestream-mode' is on."
 
 (defun lifestream--open (doc display)
   "Open DOC, showing its buffer with function DISPLAY."
-  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) doc)
-               (`(,provider . ,id) (lifestream--parse-key key))
+  (pcase-let* ((file (lifestream-doc-file doc))
+               (`(,provider . ,id)
+                (lifestream--parse-key (lifestream-doc-key doc)))
                (open (and provider (lifestream-provider-open provider)))
                (result (and open (funcall open id file))))
     (cond ((bufferp result) (funcall display result))
@@ -1825,7 +1844,7 @@ ALL-DAY means that only the day of TIME was chosen."
                       (lifestream--read-snooze-time))
                lifestream-view-mode)
   (let* ((doc (lifestream--document-at-point))
-         (parsed (lifestream--parse-key (nth 1 doc)))
+         (parsed (lifestream--parse-key (lifestream-doc-key doc)))
          (snooze (and (car parsed) (lifestream-provider-snooze (car parsed))))
          (now (float-time))
          result)
@@ -1834,25 +1853,25 @@ ALL-DAY means that only the day of TIME was chosen."
                 (and snooze all-day (>= time (lifestream--day-start 0))))
       (user-error "That is in the past: %s" (format-time-string "%F %H:%M" time)))
     (when snooze
-      (setq result (funcall snooze (cdr parsed) (nth 3 doc) (nth 2 doc)
+      (setq result (funcall snooze (cdr parsed) (lifestream-doc-file doc) (lifestream-doc-kind doc)
                             time all-day)))
     (cond ((eq result t))
           ((> time now)
            (lifestream--store-reminder doc time)
            (unless result
              (message "Back on %s: %s" (format-time-string "%a %d %b, %H:%M" time)
-                      (nth 4 doc))))
+                      (lifestream-doc-title doc))))
           ((not result) (user-error "That is in the past")))
     (setq lifestream--future-cache nil)
     (lifestream--refresh)))
 
 (defun lifestream--store-reminder (doc time)
   "Store a reminder of DOC at TIME, instead of an earlier one."
-  (pcase-let* ((`(,_ ,key ,kind ,file ,title . ,_) doc)
-               (key (if (consp key)
-                        (format "%s:%s" (lifestream-provider-name (car key))
-                                (cdr key))
-                      key)))
+  (let* ((key (lifestream-doc-key doc))
+         (key (if (consp key)
+                  (format "%s:%s" (lifestream-provider-name (car key))
+                          (cdr key))
+                key)))
     (lifestream--flush)
     (lifestream--call-in-transaction
      (lambda ()
@@ -1861,17 +1880,19 @@ ALL-DAY means that only the day of TIME was chosen."
                               "SELECT id FROM documents WHERE key = ?"
                               (list key)))))
          (lifestream--delete-reminder id))
-       (lifestream--store time "reminder" (list :key key :kind kind
-                                                :file file :title title))))))
+       (lifestream--store time "reminder" (list :key key
+                                                :kind (lifestream-doc-kind doc)
+                                                :file (lifestream-doc-file doc)
+                                                :title (lifestream-doc-title doc)))))))
 
 (defun lifestream--check-snooze (doc)
   "Signal an error if DOC cannot be snoozed."
-  (pcase-let ((`(,provider . ,id) (lifestream--parse-key (nth 1 doc))))
-    (when (and (null (car doc))
+  (pcase-let ((`(,provider . ,id) (lifestream--parse-key (lifestream-doc-key doc))))
+    (when (and (null (lifestream-doc-id doc))
                (not (and provider (lifestream-provider-snooze provider)))
                (or (not (stringp id))
-                   (nth 8 doc)
-                   (> (nth 5 doc) (float-time))))
+                   (lifestream-doc-overdue doc)
+                   (> (lifestream-doc-time doc) (float-time))))
       (user-error "This already has a date; change it where it comes from"))))
 
 (defun lifestream-forget ()
@@ -1886,18 +1907,21 @@ again, add it to `lifestream-exclude'."
 
 (defun lifestream--forget-reminder (doc)
   "Ask, and delete the reminder of DOC."
-  (when (y-or-n-p (format "Cancel the reminder for %s? " (nth 4 doc)))
-    (lifestream--delete-reminder (car doc))
+  (when (y-or-n-p (format "Cancel the reminder for %s? " (lifestream-doc-title doc)))
+    (lifestream--delete-reminder (lifestream-doc-id doc))
     ;; It may have been stored only for the reminder.
     (sqlite-execute (lifestream--db)
                     "DELETE FROM documents WHERE id = ? AND NOT EXISTS
                      (SELECT 1 FROM events WHERE document = documents.id)"
-                    (list (car doc)))
+                    (list (lifestream-doc-id doc)))
     (lifestream--refresh)))
 
 (defun lifestream--forget (doc)
   "Ask, and delete the history of DOC."
-  (pcase-let ((`(,id ,key ,_ ,file ,title . ,_) doc))
+  (let ((id (lifestream-doc-id doc))
+        (key (lifestream-doc-key doc))
+        (file (lifestream-doc-file doc))
+        (title (lifestream-doc-title doc)))
     (unless id
       (user-error "Lifestream does not store this, so it cannot forget it"))
     (when (y-or-n-p (format "Forget the history of %s? " title))
