@@ -330,6 +330,18 @@
 
 ;; Hideshow
 (add-hook 'prog-mode-hook #'hs-minor-mode)
+(defun +hs-set-up-overlay (overlay)
+  "Show how many lines the folded OVERLAY hides."
+  (let ((lines (1- (count-lines (overlay-start overlay) (overlay-end overlay)))))
+    (overlay-put overlay 'display
+                 (propertize (cond ((> lines 1) (format " ⋯ %d lines" lines))
+                                   ((= lines 1) " ⋯ 1 line")
+                                   (t " ⋯"))
+                             'face 'shadow
+                             'mouse-face 'highlight
+                             'help-echo "mouse-1: show hidden lines"
+                             'keymap '(keymap (mouse-1 . hs-toggle-hiding))))))
+(setq hs-set-up-overlay #'+hs-set-up-overlay)
 (with-eval-after-load 'hideshow
   (diminish 'hs-minor-mode ""))
 
