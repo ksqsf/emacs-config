@@ -77,30 +77,52 @@ FILTER are the terms that are not just text; see `lifestream-filter'."
         (stream (car (lifestream--parse-filter lifestream--filter))))
     (lambda (doc) (and (funcall new doc) (funcall stream doc)))))
 
+;;;; Matching
+
+(defun lifestream-search-exact-p (word)
+  "Return non-nil if the case of WORD matters, as it has capital letters."
+  (let ((case-fold-search nil))
+    (string-match-p "[[:upper:]]" word)))
+
+(defun lifestream-search-find (word text &optional start)
+  "Return the position of WORD in TEXT from START, or nil.
+This sets the match data.  Case matters only if WORD has capital letters."
+  (let ((case-fold-search (not (lifestream-search-exact-p word))))
+    (string-match (regexp-quote word) text start)))
+
+(defun lifestream-search-match-p (words text)
+  "Return non-nil if all WORDS are in TEXT."
+  (save-match-data
+    (cl-every (lambda (word) (lifestream-search-find word text)) words)))
+
 ;;;; Programs
 
 (defun lifestream-search-grep (patterns files &rest options)
   "Return a command to print the lines of FILES that match one of PATTERNS.
 Before each line is the file name and a null character; read them with
-`lifestream-search-next-line'.  Case does not matter.  OPTIONS can be:
+`lifestream-search-next-line'.  OPTIONS can be:
 
+  `exact'   case matters
   `regexp'  PATTERNS are extended regexps, not plain text
   `lines'   print line numbers and a colon before lines, and cut long ones
   `text'    search in files that look like binary ones, too"
   (let ((regexp (memq 'regexp options))
         (lines (memq 'lines options))
+        (exact (memq 'exact options))
         (text (memq 'text options)))
     (append
      (cond ((executable-find "rg")
             `("rg" "--no-config" "--no-heading" "--color=never"
-              "--with-filename" "--null" "--ignore-case"
+              "--with-filename" "--null"
+              ,(if exact "--case-sensitive" "--ignore-case")
               ,@(unless regexp '("--fixed-strings"))
               ,@(if lines '("--line-number" "--max-columns=2000"
                             "--max-columns-preview")
                   '("--no-line-number"))
               ,@(and text '("--text"))))
            ((executable-find "grep")
-            `("grep" "-i" "-H" "--null" "--color=never"
+            `("grep" "-H" "--null" "--color=never"
+              ,@(unless exact '("-i"))
               ,(if regexp "-E" "-F")
               ,@(and lines '("-n"))
               ,(if text "-a" "-I")))
@@ -142,30 +164,30 @@ Call this first at the beginning of the buffer."
 All of WORDS must be in the file, but not in the same line."
   (when-let* ((docs (cl-remove-if-not #'lifestream-search--file-p docs)))
     (list (cons (lifestream-search-grep
-                 words (mapcar #'lifestream-doc-file docs) 'lines)
+                 words (mapcar #'lifestream-doc-file docs) 'lines
+                 (and (cl-every #'lifestream-search-exact-p words) 'exact))
                 (lambda () (lifestream-search--found-files docs words))))))
 
 (defun lifestream-search--found-files (docs words)
   "Return those of DOCS with all WORDS in the output in the current buffer."
-  (let ((lines (make-hash-table :test #'equal))
-        (case-fold-search t)
-        (regexps (mapcar #'regexp-quote words)))
+  (let ((lines (make-hash-table :test #'equal)))
     (while-let ((file (lifestream-search-next-line)))
       (when (looking-at "\\([0-9]+\\):\\(.*\\)")
         (let* ((number (match-string-no-properties 1))
                (text (match-string-no-properties 2))
-               (here (cl-remove-if-not (lambda (regexp)
-                                         (string-match-p regexp text))
-                                       regexps)))
-          (push (list here number text) (gethash file lines)))))
+               (here (cl-remove-if-not (lambda (word)
+                                         (lifestream-search-find word text))
+                                       words)))
+          (when here
+            (push (list here number text) (gethash file lines))))))
     (cl-loop
      for doc in docs
      for found = (nreverse (gethash (lifestream-doc-file doc) lines))
      when (and found
-               (cl-every (lambda (regexp)
-                           (cl-some (lambda (line) (member regexp (car line)))
+               (cl-every (lambda (word)
+                           (cl-some (lambda (line) (member word (car line)))
                                     found))
-                         regexps))
+                         words))
      collect (cons doc
                    ;; Best lines first; the sort is stable.
                    (mapcar (pcase-lambda (`(,_ ,number ,text))
@@ -196,9 +218,10 @@ It is the same for the same mail in different programs."
 
 (defun lifestream-search--snippet (text words)
   "Return the part of TEXT around the first of WORDS, on one line."
-  (let* ((case-fold-search t)
-         (regexp (regexp-opt words))
-         (start (or (string-match regexp text) 0))
+  (let* ((start (apply #'min (or (delq nil (mapcar (lambda (word)
+                                                     (lifestream-search-find word text))
+                                                   words))
+                                 '(0))))
          (end (min (length text) (+ start 160)))
          (from (max 0 (- start 40))))
     ;; Start with a whole word, if there are spaces.
@@ -209,12 +232,13 @@ It is the same for the same mail in different programs."
     (let ((snippet (concat (if (> from 0) "…" "")
                            (string-trim (replace-regexp-in-string
                                          "[ \t\n\r]+" " "
-                                         (substring text from end)))))
-          (position 0))
-      (while (string-match regexp snippet position)
-        (setq position (match-end 0))
-        (put-text-property (match-beginning 0) position
-                           'face 'lifestream-search-match snippet))
+                                         (substring text from end))))))
+      (dolist (word words)
+        (let ((position 0))
+          (while (lifestream-search-find word snippet position)
+            (setq position (match-end 0))
+            (put-text-property (match-beginning 0) position
+                               'face 'lifestream-search-match snippet))))
       (truncate-string-to-width snippet 110 nil nil t))))
 
 (defun lifestream-search--insert (words)
@@ -418,8 +442,6 @@ were searched for."
   (pcase-let* ((`(,words . ,filter)
                 (lifestream-search--parse-query lifestream-search--query))
                (predicate (lifestream-search--predicate filter))
-               (case-fold-search t)
-               (regexps (mapcar #'regexp-quote words))
                (inhibit-read-only t))
     (setq lifestream-search--found (make-hash-table :test #'equal)
           lifestream-search--errors nil
@@ -428,9 +450,7 @@ were searched for."
     (insert "\nSearching…\n")
     (let ((docs (cl-remove-if-not predicate (lifestream--candidates nil nil))))
       (dolist (doc docs)
-        (when (cl-every (lambda (regexp)
-                          (string-match-p regexp (lifestream-doc-title doc)))
-                        regexps)
+        (when (lifestream-search-match-p words (lifestream-doc-title doc))
           (lifestream-search--add doc nil)))
       (dolist (job (lifestream-search--jobs docs words))
         (lifestream-search--start job words predicate)))
@@ -530,7 +550,8 @@ This searches in files that you have used, in the messages of commits, in
 what was said in sessions of coding agents, in all mail that mu or
 notmuch know, and in the titles of all documents.  All words must be in
 the document, for agents in the same message.  Double quotes keep words
-together.  Case does not matter.
+together.  Case matters only for words with capital letters, and never in
+the text of mail.
 
 QUERY can also have the terms of `lifestream-filter' that are not just
 text, for example \"sqlite kind:commit,agent since:1m\".

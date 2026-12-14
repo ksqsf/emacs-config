@@ -103,6 +103,10 @@ are more options for \"git log\"."
                            :title (match-string 3 line)
                            :file root))))
 
+(declare-function lifestream-search-find "lifestream-search"
+                  (word text &optional start))
+(declare-function lifestream-search-match-p "lifestream-search" (words text))
+
 (defun lifestream-git--search (words directory)
   "Return jobs that search commit messages in DIRECTORY for WORDS."
   (when (executable-find "git")
@@ -110,25 +114,30 @@ are more options for \"git log\"."
      (lambda (root)
        (cons `("git" "-C" ,root
                ,@(apply #'lifestream-git--arguments root (float-time)
-                        "%H %ct %s%n%b" "--all-match" "--regexp-ignore-case"
+                        "%H %ct %s%n%b" "--all-match"
+                        ;; `lifestream-git--found' checks the case.
+                        "--regexp-ignore-case"
                         (mapcar (lambda (word) (concat "--grep=" word)) words)))
              (lambda () (lifestream-git--found root words))))
      (lifestream-git--roots directory))))
 
 (defun lifestream-git--found (root words)
   "Return the commits of ROOT in the current buffer, with lines with WORDS."
-  (let ((case-fold-search t))
-    (cl-loop
-     for commit in (split-string (buffer-string) "\0" t)
-     when (string-match "\\`\\([^ ]+\\) \\([0-9]+\\) \\(.*\\)" commit)
-     collect (cons (list :id (match-string 1 commit)
-                         :time (float (string-to-number (match-string 2 commit)))
-                         :title (match-string 3 commit)
-                         :file root)
-                   ;; The title is shown anyway.
-                   (cl-loop for line in (cdr (split-string commit "\n" t))
-                            when (string-match-p (regexp-opt words) line)
-                            collect (cons "" line))))))
+  (cl-loop
+   for commit in (split-string (buffer-string) "\0" t)
+   when (and (string-match "\\`\\([^ ]+\\) \\([0-9]+\\) \\(.*\\)" commit)
+             (lifestream-search-match-p
+              words (substring commit (match-beginning 3))))
+   collect (cons (list :id (match-string 1 commit)
+                       :time (float (string-to-number (match-string 2 commit)))
+                       :title (match-string 3 commit)
+                       :file root)
+                 ;; The title is shown anyway.
+                 (cl-loop for line in (cdr (split-string commit "\n" t))
+                          when (cl-some (lambda (word)
+                                          (lifestream-search-find word line))
+                                        words)
+                          collect (cons "" line)))))
 
 (defun lifestream-git--past (end limit directory)
   "Return the last LIMIT commits before END, in DIRECTORY if non-nil."

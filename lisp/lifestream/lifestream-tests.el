@@ -1332,6 +1332,11 @@
             (should (equal (funcall search "emacs -in:two") '("claude" "pi")))
             (should-not (funcall search "emacs kind:file"))
             (should (equal (funcall search "emacs" "/w/one") '("claude" "pi")))
+            ;; Case matters for words with capital letters only.
+            (should (equal (funcall search "EMACS") '("pi")))
+            (should (equal (funcall search "Emacs PARSERS") nil))
+            (should (equal (funcall search "Emacs parsers") '("claude")))
+            (should (equal (funcall search "EM acs") '("pi")))
             ;; All words, in any order, in one message.
             (should (equal (funcall search "emacs parsers") '("claude")))
             (should (equal (funcall search "emacs 解析") nil))
@@ -1361,7 +1366,7 @@
       (should (equal "…cccc dddd eeee ffff gggg hhhh iiii word"
                      (substring-no-properties
                       (lifestream-search--snippet
-                       "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii word" '("WORD")))))
+                       "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii word" '("word")))))
       ;; Nothing is stored.
       (should-not (lifestream-tests--docs))
       (kill-buffer "*lifestream: search*"))))
@@ -1403,7 +1408,13 @@
                         (and (member name (list program "git"))
                              (funcall find name)))))
             (should (equal (funcall search "zebra") '("Subject one" "Zebras!" "a.txt")))
-            (should (equal (funcall search "STRIPES") '("a.txt" "b.txt")))
+            (should (equal (funcall search "stripes") '("a.txt" "b.txt")))
+            ;; Case matters for words with capital letters only.
+            (should-not (funcall search "STRIPES"))
+            (should (equal (funcall search "Zebra") '("Subject one" "Zebras!")))
+            (should (equal (funcall search "Zebra SUBJECT") nil))
+            (should (equal (funcall search "Zebra subject") '("Subject one")))
+            (should-not (funcall search "Zebra first"))
             ;; Words can be in different lines of a file or message.
             (should (equal (funcall search "zebra first") '("a.txt")))
             (should (equal (funcall search "zebra subject") '("Subject one")))

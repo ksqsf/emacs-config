@@ -229,6 +229,8 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
 
 (declare-function lifestream-search-grep "lifestream-search"
                   (patterns files &rest options))
+(declare-function lifestream-search-exact-p "lifestream-search" (word))
+(declare-function lifestream-search-match-p "lifestream-search" (words text))
 (declare-function lifestream-search-next-line "lifestream-search" ())
 
 (defconst lifestream-agent-logs--injected
@@ -241,16 +243,18 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
                        "codex_internal_context" "skill"))))
   "Regexp for the start of text in user messages that the user did not write.")
 
-(defun lifestream-agent-logs--regexp (words)
-  "Return an extended regexp for lines of a log that may match WORDS.
-It looks for the longest word only, in a message of the user or agent.
+(defun lifestream-agent-logs--longest (words)
+  "Return the longest of WORDS."
+  (car (sort (copy-sequence words)
+             (lambda (a b) (> (length a) (length b))))))
+
+(defun lifestream-agent-logs--regexp (word)
+  "Return an extended regexp for lines of a log with WORD in a message.
 The word must be in a string that is the text of the message: logs are
 mostly output of tools, which takes long to read."
-  (let* ((word (car (sort (copy-sequence words)
-                          (lambda (a b) (> (length a) (length b))))))
-         ;; As it is written inside of a JSON string.
-         (json (substring (decode-coding-string (json-serialize word) 'utf-8)
-                          1 -1)))
+  (let ((json (substring (decode-coding-string (json-serialize word) 'utf-8)
+                         1 -1)))
+    ;; This is how it is written inside of a JSON string.
     (concat "\"role\": ?\"(user|assistant)\""
             "(, ?\"content\": ?\"|.*\"text\": ?\")([^\"\\\\]|\\\\.)*"
             (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&" json))))
@@ -284,9 +288,7 @@ The programs use about the same format for messages."
 (defun lifestream-agent-logs--matches (words)
   "Return the messages with all WORDS in the output in the current buffer.
 The value is a hash table from logs to lists of (ROLE . TEXT), last first."
-  (let ((matches (make-hash-table :test #'equal))
-        (case-fold-search t)
-        (regexps (mapcar #'regexp-quote words)))
+  (let ((matches (make-hash-table :test #'equal)))
     (while-let ((log (lifestream-search-next-line)))
       (when-let* ((message (lifestream-agent-logs--message
                             (ignore-errors
@@ -294,9 +296,7 @@ The value is a hash table from logs to lists of (ROLE . TEXT), last first."
                                                  :array-type 'list
                                                  :null-object nil
                                                  :false-object nil))))
-                  ((cl-every (lambda (regexp)
-                               (string-match-p regexp (cdr message)))
-                             regexps)))
+                  ((lifestream-search-match-p words (cdr message))))
         (push (cons (if (equal (car message) "user") "you" "agent")
                     (cdr message))
               (gethash log matches))))
@@ -317,12 +317,14 @@ printed is not searched, nor is text that the programs add to messages."
                       (string-prefix-p
                        directory (lifestream-agent-session-directory session)))
                     sessions)
-                 sessions)))
+                 sessions))
+              ;; The other words are checked later.
+              (word (lifestream-agent-logs--longest words)))
     (list
      (cons (lifestream-search-grep
-            (list (lifestream-agent-logs--regexp words))
+            (list (lifestream-agent-logs--regexp word))
             (mapcar #'lifestream-agent-session-log sessions)
-            'regexp 'text)
+            'regexp 'text (and (lifestream-search-exact-p word) 'exact))
            (lambda ()
              (let ((matches (lifestream-agent-logs--matches words)))
                (cl-loop for session in sessions
