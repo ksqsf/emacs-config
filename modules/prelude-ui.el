@@ -53,8 +53,6 @@
 (set-face-attribute 'mode-line-inactive nil :box nil :underline nil :overline nil)
 (set-face-attribute 'mode-line-active nil :box nil :underline nil :overline nil)
 
-(setq mode-line-compact 'long)
-
 ;; I'm the winner ;-)
 (use-package winner
   :disabled                             ; Disabled due to clear evidence that this contributes to 10% latency
@@ -71,6 +69,8 @@
   ;; M-0 is reserved for Treemacs
   ;; Treemacs will be moved here from apps soon
   :hook ((after-init . winum-mode))
+  :init
+  (setq winum-auto-setup-mode-line nil) ; prelude-modeline shows the number
   :bind (("M-1" . winum-select-window-1)
          ("M-2" . winum-select-window-2)
          ("M-3" . winum-select-window-3)
