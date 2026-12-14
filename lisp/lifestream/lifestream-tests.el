@@ -1239,5 +1239,25 @@
           (should (= 2 (funcall reminders)))
           (should (buffer-modified-p (get-file-buffer file))))))))
 
+(ert-deftest lifestream-agent-sessions-do-not-connect ()
+  (lifestream-tests--with-env
+    (let ((process-environment (cons (concat "PI_CODING_AGENT_DIR=" dir "pi")
+                                     process-environment))
+          (lifestream--limit 9))
+      (cl-loop for cwd in '("/ssh:nowhere:/home/" "/gone/")
+               for n from 1
+               do (lifestream-tests--log
+                   (format "%spi/sessions/x/%08d-0000-0000-0000-000000000000.jsonl"
+                           dir n)
+                   `((:cwd ,cwd :timestamp "2026-12-01T00:00:00Z")) 10))
+      (lifestream-mode 1)
+      (lifestream-terminal-mode 1)
+      (cl-letf (((symbol-function 'tramp-file-name-handler)
+                 (lambda (operation &rest args)
+                   (if (eq operation 'file-remote-p) "/ssh:nowhere:"
+                     (ert-fail (list operation args))))))
+        (should (equal '("/gone/") (mapcar #'lifestream-doc-file
+                                           (lifestream--past))))))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

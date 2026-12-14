@@ -112,7 +112,8 @@ Return (DIRECTORY . START), or `skip', or nil if there is nothing yet."
                    (float-time (parse-iso8601-time-string start))))))))
 
 (defun lifestream-agent-logs-sessions (program)
-  "Return all sessions of PROGRAM that have a log, in any order."
+  "Return all sessions of PROGRAM that have a log, in any order.
+Leave out those in remote directories."
   (let ((skip (plist-get (cdr (assoc program lifestream-agent-logs)) :skip)))
     (cl-loop
      for log in (lifestream-agent-logs--files program)
@@ -121,7 +122,10 @@ Return (DIRECTORY . START), or `skip', or nil if there is nothing yet."
      for head = (and id (with-memoization
                             (gethash log lifestream-agent-logs--cache)
                           (ignore-errors (lifestream-agent-logs--read log skip))))
-     for attributes = (and (consp head) (file-attributes log))
+     ;; Merely looking at a remote directory would connect to it.
+     for attributes = (and (consp head)
+                           (not (file-remote-p (car head)))
+                           (file-attributes log))
      when attributes
      collect (make-lifestream-agent-session
               :program program :id id
