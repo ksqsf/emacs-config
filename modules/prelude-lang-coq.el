@@ -1,16 +1,19 @@
 ;;; -*- lexical-binding: t; -*-
 
 (use-package proof-general
-  :commands (coq-mode)
   :mode ("\\.v\\'" . coq-mode)
   :custom
   (proof-splash-enable nil))
 
-(use-package company-coq
-  :hook (coq-mode . company-coq-mode)
-  :config
-  (setq company-coq-live-on-the-edge t))
-
+;; ;; install lsp server: opam install coq-lsp 
+;; (use-package rocq-mode
+;;   :vc ( :fetcher codeberg
+;;         :repo "jpoiret/rocq-mode.el"
+;;         :rev :newest)
+;;   :mode "\\.v\\'"
+;;   :hook
+;;   (rocq-mode . rocq-follow-viewport-mode)
+;;   (rocq-mode . rocq-auto-goals-at-point-mode))
 
 ;;
 ;; The following code is historic.

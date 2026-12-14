@@ -175,6 +175,12 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
   (interactive "P")
   (+ai-terminal "codex" "resume" arg))
 
+(defun +claude (&optional arg)
+  "Create or switch to this project's Claude Code.
+With C-u, start a new session; with C-u C-u, pick a session to resume."
+  (interactive "P")
+  (+ai-terminal "claude" "resume" arg))
+
 (defun +pi (&optional arg)
   "Switch to this project's Pi buffer, or start one.
 With C-u, start a new session; with C-u C-u, pick a session to resume."

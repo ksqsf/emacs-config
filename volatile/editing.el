@@ -292,65 +292,6 @@ The results are stored in three buffers:
   (next-line)
   (sort-fields 2 (region-beginning) (region-end)))
 
-(defun update-weasel-kagiroi ()
-  "Install kagiroi to weasel and deploy."
-  (interactive)
-  (let ((default-directory "~/src/Clone/plum/")
-        (deployer-path (car (last (file-expand-wildcards "/mnt/d/Program Files/Rime/weasel-*/WeaselDeployer.exe")))))
-    (with-environment-variables (("rime_dir" "/mnt/d/Rime/")
-                                 ("no_update" "1"))
-      (shell-command (format "bash rime-install rimeinn/rime-kagiroi@main && \"%s\" /deploy &" deployer-path)))))
-
-(defvar plum-dir (expand-file-name "~/src/Clone/plum/")
-  "Default plum dir")
-
-(defun plum-install (recipe &optional deploy-cmd)
-  "Update rime"
-  (interactive)
-  (setq deploy-cmd (or deploy-cmd "true"))
-  (let ((default-directory plum-dir))
-    (shell-command (format "bash rime-install %s && %s &"
-                           recipe
-                           deploy-cmd))))
-
-(defun f5m-deploy-cmd ()
-  "\"/Library/Input Methods/Fcitx5.app/Contents/bin/fcitx5-curl\" /config/addon/rime/deploy -X POST -d '{}'")
-
-(defun update-f5m ()
-  (interactive)
-  (with-environment-variables (("rime_dir" (expand-file-name "~/.local/share/fcitx5/rime/"))
-                               ("branch_moran" "main"))
-    (plum-install "rimeinn/rime-mkm/mkm-packages.conf" (f5m-deploy-cmd))))
-
-(defun weasel-deploy-cmd ()
-  (let ((deployer-path (car (last (file-expand-wildcards "/mnt/d/Program Files/Rime/weasel-*/WeaselDeployer.exe")))))
-    (format "\"%s\" /deploy" deployer-path)))
-
-(defun update-weasel ()
-  "Update weasel."
-  (interactive)
-  (with-environment-variables (("rime_dir" "/mnt/d/Rime/"
-                                "branch_moran" "main"))
-    (plum-install "rimeinn/rime-mkm/mkm-packages.conf" (weasel-deploy-cmd))))
-
-(defun update-emacs-rime ()
-  "Update emacs-rime."
-  (interactive)
-  (with-environment-variables (("rime_dir" "~/.emacs.d/var/rime/"
-                                "branch_moran" "main"))
-    (plum-install "rimeinn/rime-mkm/mkm-packages.conf")))
-
-(defun update-squirrel ()
-  "Update squirrel."
-  (interactive)
-  (let ((plum-dir "~/plum"))
-    (with-environment-variables (("rime_dir" (expand-file-name "~/Library/Rime"))
-                                 ("branch_moran" "main"))
-      (plum-install "rimeinn/rime-mkm/mkm-packages.conf"
-                    "'/Library/Input Methods/Squirrel.App/Contents/MacOS/Squirrel' --reload"))))
-
-
-
 (defun my-update-rime-file-date ()
   "Update rime yaml versions."
   (catch 'foo
