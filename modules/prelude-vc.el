@@ -205,6 +205,7 @@ Emacs shows `display' properties where hidden text starts."
 (use-package diff-notes
   :ensure nil
   :after diff-mode
+  :init (setq diff-notes-save-file (no-littering-expand-var-file-name "diff-notes.eld"))
   :config (diff-notes-mode 1))
 
 (use-package forge

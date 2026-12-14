@@ -15,8 +15,8 @@
 ;;
 ;; The notes are pasted, not submitted, so that you can add something.
 ;; With a prefix argument, they are only copied.  Agents are found in
-;; `agent-shell' and in terminals of `ghostel'.  Notes are kept until they
-;; are sent or Emacs is closed.
+;; `agent-shell' and in terminals of `ghostel'.  Notes are kept in
+;; `diff-notes-save-file' until they are sent.
 
 ;;; Code:
 
@@ -56,6 +56,57 @@ other hunks or files."
 (defvar diff-notes--all nil
   "Alist from repositories to their notes.")
 
+;;;; Saving
+
+(defcustom diff-notes-save-file (locate-user-emacs-file "diff-notes.eld")
+  "File in which notes are kept until they are sent."
+  :type 'file :group 'diff-mode)
+
+(defvar diff-notes--loaded nil
+  "Whether the saved notes were loaded.")
+
+(defun diff-notes--load ()
+  "Load the saved notes, once."
+  (unless diff-notes--loaded
+    (when (file-exists-p diff-notes-save-file)
+      (condition-case err
+          (let ((saved (with-temp-buffer
+                         (insert-file-contents diff-notes-save-file)
+                         (read (current-buffer)))))
+            (unless (and (listp saved)
+                         (cl-every (lambda (entry)
+                                     (and (stringp (car-safe entry))
+                                          (cl-every #'diff-notes-note-p (cdr entry))))
+                                   saved))
+              (error "Not a list of notes"))
+            (pcase-dolist (`(,root . ,notes) saved)
+              (setf (alist-get root diff-notes--all nil nil #'equal)
+                    (append notes (alist-get root diff-notes--all nil nil #'equal)))))
+        ;; Keep the file, as it would be overwritten.
+        (error (let ((backup (concat diff-notes-save-file ".bad")))
+                 (rename-file diff-notes-save-file backup t)
+                 (display-warning 'diff-notes
+                                  (format "Cannot read the saved notes (%s); they are now in %s"
+                                          (error-message-string err) backup))))))
+    (setq diff-notes--loaded t)))
+
+(defun diff-notes--save ()
+  "Save all notes."
+  (let ((print-length nil) (print-level nil) (print-circle nil)
+        (coding-system-for-write 'utf-8-emacs-unix)
+        (temp (concat diff-notes-save-file ".tmp")))
+    (make-directory (file-name-directory diff-notes-save-file) t)
+    ;; Notes quote code, which may be private.
+    (with-file-modes #o600
+      (with-temp-buffer
+        (insert ";; -*- mode: lisp-data; coding: utf-8-emacs -*-\n")
+        (prin1 diff-notes--all (current-buffer))
+        (insert "\n")
+        (write-region nil nil temp nil 'silent)))
+    (rename-file temp diff-notes-save-file t)))
+
+;;;; Repositories
+
 (defun diff-notes--root ()
   "Return the root of this repository, or this directory if there is none."
   (let ((backend (vc-responsible-backend default-directory t)))
@@ -67,11 +118,14 @@ other hunks or files."
 
 (defun diff-notes--notes ()
   "Return the notes of this repository."
+  (diff-notes--load)
   (alist-get (diff-notes--root) diff-notes--all nil nil #'equal))
 
 (defun diff-notes--set (notes)
-  "Set the notes of this repository to NOTES, and show them."
+  "Set the notes of this repository to NOTES, save them, and show them."
+  (diff-notes--load)
   (setf (alist-get (diff-notes--root) diff-notes--all nil 'remove #'equal) notes)
+  (diff-notes--save)
   (let ((root (diff-notes--root)))
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer
@@ -742,6 +796,7 @@ them.  They are always copied, too."
   :global t :group 'diff-mode
   (if diff-notes-mode
       (progn
+        (diff-notes--load)
         (keymap-set diff-mode-read-only-map ";" #'diff-notes-edit)
         ;; This map is for keys with M-, such as M-; here.
         (keymap-set diff-mode-shared-map ";" #'diff-notes-list)
