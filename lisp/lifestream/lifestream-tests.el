@@ -1427,5 +1427,95 @@
       (should (equal (funcall search "stripes") '("a.txt")))
       (kill-buffer "*lifestream: search*"))))
 
+(ert-deftest lifestream-worklog ()
+  (require 'lifestream-worklog)
+  (lifestream-tests--with-env
+    (let* ((org-persist-directory (expand-file-name "persist" dir))
+           (inhibit-message t) (answer t)
+           (p (expand-file-name "p/" dir))
+           (at (lambda (day hour) (+ (lifestream--day-start day) (* 3600 hour))))
+           (add (lambda (time action kind file title &optional key)
+                  (lifestream--store time action
+                                     (list :key (or key file) :kind kind
+                                           :file file :title title))))
+           (today (current-time))
+           (yesterday (time-subtract nil 86400)))
+      (make-directory (expand-file-name "p/.git" dir) t)
+      (lifestream-mode 1)
+      (lifestream-git-mode 1)
+      (funcall add (funcall at -1 10) "save" "file" (concat p "a.el") "a.el")
+      (funcall add (funcall at -1 11) "done" "done" (concat p "t.org") "Task" "org:1")
+      ;; Looked at again today, which is not work.
+      (funcall add (funcall at 0 0) "visit" "file" (concat p "a.el") "a.el")
+      (funcall add (funcall at -1 12) "input" "agent" p "claude · Fix · it" "terminal:claude:1")
+      (funcall add (funcall at -1 13) "input" "agent" p "pi · p · 0123abcd" "terminal:pi:2")
+      (funcall add (funcall at -1 14) "send" "mail" "(sent)" "Hi → Ann" "gnus:1")
+      (funcall add (funcall at -1 15) "visit" "web" "x.org" "Page" "eww:1")
+      (funcall add (funcall at -1 15) "reminder" "web" "x.org" "Page" "eww:1")
+      (funcall add (funcall at -1 16) "input" "terminal" p "shell" "terminal:shell:p")
+      (cl-letf (((lifestream-provider-past (lifestream--provider 'git))
+                 (lambda (&rest _)
+                   (list (list :id "c" :time (funcall at -1 9) :title "Commit" :file p)
+                         (list :id "d" :time (funcall at -3 9) :title "Old" :file p))))
+                ((symbol-function 'y-or-n-p) (lambda (&rest _) answer)))
+        (with-temp-buffer
+          (org-mode)
+          (insert "Mine\n* Thoughts\nText")
+          (lifestream-worklog yesterday yesterday)
+          (let ((text (concat "Mine\n* Thoughts\nText\n* Worklog\n** p\n"
+                              "- DONE [[file:" (abbreviate-file-name p) "t.org][Task]]\n"
+                              "- Commit\n"
+                              "- Agents: Fix · it (claude); 1 unnamed\n"
+                              "- Files: [[file:" (abbreviate-file-name p) "a.el][a.el]]\n"
+                              "** Other\n- Mail sent: Hi → Ann\n")))
+            (setq text (string-replace
+                        (concat "[[file:" (abbreviate-file-name p) "t.org][Task]]")
+                        "Task" text))
+            (should (equal text (buffer-string)))
+            ;; Again: only its own heading changes.
+            (goto-char (point-max))
+            (insert "* After\nkeep\n")
+            (lifestream-worklog yesterday yesterday)
+            (should (equal (concat text "* After\nkeep\n") (buffer-string)))
+            (setq answer nil)
+            (should-error (lifestream-worklog yesterday yesterday) :type 'user-error)
+            (should (equal (concat text "* After\nkeep\n") (buffer-string)))
+            ;; A range of days, and a day without work.
+            (setq answer t)
+            (lifestream-worklog (time-subtract nil (* 4 86400)) yesterday)
+            (should (string-search "- Old\n- Commit\n" (buffer-string)))
+            (should-error (lifestream-worklog today today) :type 'user-error)
+            (should (string-search "Commit" (buffer-string)))))
+        ;; Under a heading of another level, keeping its properties.
+        (with-temp-buffer
+          (org-mode)
+          (insert "* Day\n** Worklog\n:PROPERTIES:\n:A: b\n:END:\n* Next\n")
+          (lifestream-worklog yesterday yesterday)
+          (should (string-match-p ":END:\n\\*\\*\\* p\n\\(?:.*\n\\)+\\* Next\n\\'"
+                                  (buffer-string))))
+        (with-temp-buffer
+          (should-error (lifestream-worklog yesterday yesterday)
+                        :type 'user-error))))))
+
+(defvar denote-directory)
+(defvar denote-journal-directory)
+
+(ert-deftest lifestream-worklog-journal-day ()
+  (skip-unless (require 'denote-journal nil t))
+  (require 'lifestream-worklog)
+  (let* ((dir (file-name-as-directory (make-temp-file "lifestream" t)))
+         (denote-directory dir) (denote-journal-directory dir)
+         (day (lambda (file)
+                (with-temp-buffer
+                  (setq buffer-file-name (concat dir file))
+                  (prog1 (format-time-string "%F" (lifestream-worklog--day))
+                    (setq buffer-file-name nil))))))
+    (unwind-protect
+        (progn
+          (should (equal "2026-12-10" (funcall day "20261210T022711--x__journal.org")))
+          (should (equal (format-time-string "%F")
+                         (funcall day "20261210T022711--x__work.org"))))
+      (delete-directory dir t))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

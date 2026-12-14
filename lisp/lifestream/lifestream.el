@@ -60,6 +60,7 @@
 ;; can be saved, as a bookmark.  `a' shows what else was going on around the
 ;; time of a document, `h' its history, and `S' summarizes the stream.  `G'
 ;; searches in the contents of files, commits and agent sessions.
+;; `lifestream-worklog' inserts what you did on a day into an Org buffer.
 ;;
 ;; This file records, and defines what providers need; lifestream-view.el
 ;; has the commands to look at the stream.
@@ -838,6 +839,7 @@ stop recording for a while."
 
 (autoload 'lifestream--show "lifestream-view")
 (autoload 'lifestream-search "lifestream-search" nil t)
+(autoload 'lifestream-worklog "lifestream-worklog" nil t)
 
 (declare-function bookmark-get-handler "bookmark" (bookmark-name-or-record))
 (declare-function bookmark-maybe-load-default-file "bookmark" ())
