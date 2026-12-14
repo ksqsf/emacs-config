@@ -31,6 +31,7 @@
 ;;; Code:
 
 (require 'lifestream-view)
+(require 'text-property-search)
 
 (defcustom lifestream-search-matches 3
   "How many matches to show for each document."
@@ -53,6 +54,10 @@
 (defvar-local lifestream-search--found nil
   "Hash table from keys to (DOC . MATCHES).")
 (defvar-local lifestream-search--errors nil "Messages of failed programs.")
+(defvar-local lifestream-search--excluded nil
+  "Function that tells if a file is excluded.")
+(defvar-local lifestream-search--timer nil
+  "Timer to show what was found so far.")
 
 ;;;; Queries
 
@@ -238,29 +243,72 @@ It is the same for the same mail in different programs."
               (put-text-property line (point) 'lifestream-search-line
                                  (string-to-number label)))))
         (put-text-property start (point) 'lifestream-document doc)))
-    (when (null all)
-      (insert "\nNothing found.\n"))
+    (cond (lifestream-search--processes
+           (insert "\nSearching…\n"))
+          ((null all)
+           (insert "\nNothing found.\n")))
     (when (> more 0)
       (insert (format "\n%d older documents are not shown; search for more words.\n"
                       more)))
     (dolist (message lifestream-search--errors)
       (insert "\n" (propertize message 'face 'warning) "\n"))))
 
-(defun lifestream-search--show (words)
-  "Show what was found for WORDS, and move to the first document."
-  (let ((inhibit-read-only t))
-    (erase-buffer)
-    (lifestream-search--insert words)
+(defun lifestream-search--first ()
+  "Return the position of the first document, or nil."
+  (save-excursion
     (goto-char (point-min))
     (when-let* ((match (text-property-search-forward 'lifestream-document)))
-      (goto-char (prop-match-beginning match)))
+      (prop-match-beginning match))))
+
+(defun lifestream-search--position (key)
+  "Return the position of the document with KEY, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (cl-loop for match = (text-property-search-forward 'lifestream-document)
+             while match
+             when (equal key (lifestream-search--key (prop-match-value match)))
+             return (prop-match-beginning match))))
+
+(defun lifestream-search--show (words)
+  "Show what was found for WORDS so far.
+Move to the first document, unless the user moved to another one."
+  (when (timerp lifestream-search--timer)
+    (cancel-timer lifestream-search--timer)
+    (setq lifestream-search--timer nil))
+  (let* ((inhibit-read-only t)
+         (window (get-buffer-window nil t))
+         (old (if window (window-point window) (point)))
+         (doc (get-text-property old 'lifestream-document))
+         (moved (and doc (not (eq old (lifestream-search--first)))
+                     (lifestream-search--key doc))))
+    (erase-buffer)
+    (lifestream-search--insert words)
+    (goto-char (or (and moved (lifestream-search--position moved))
+                   (lifestream-search--first)
+                   (point-min)))
     (dolist (window (get-buffer-window-list nil nil t))
       (set-window-point window (point)))))
+
+(defun lifestream-search--show-soon (words)
+  "Show what was found for WORDS so far, in a moment."
+  (unless lifestream-search--timer
+    (let ((buffer (current-buffer)))
+      (setq lifestream-search--timer
+            (run-with-timer
+             0.05 nil
+             (lambda ()
+               (when (buffer-live-p buffer)
+                 (with-current-buffer buffer
+                   (setq lifestream-search--timer nil)
+                   (lifestream-search--show words)))))))))
 
 ;;;; Searching
 
 (defun lifestream-search--stop ()
   "Stop the search of the current buffer."
+  (when (timerp lifestream-search--timer)
+    (cancel-timer lifestream-search--timer)
+    (setq lifestream-search--timer nil))
   (let ((processes lifestream-search--processes))
     (setq lifestream-search--processes nil)
     (mapc #'delete-process processes)))
@@ -288,6 +336,9 @@ DOCS are all documents of the stream; PROVIDER is nil for files."
 WORDS and PREDICATE are for `lifestream-search--finish'."
   (let* ((default-directory (expand-file-name "~/"))
          (buffer (current-buffer))
+         ;; There can be many megabytes.
+         (read-process-output-max (max read-process-output-max (* 1024 1024)))
+         (process-adaptive-read-buffering nil)
          ;; Warnings must not end up among the results.
          (errors (make-pipe-process
                   :name "lifestream-search-errors"
@@ -311,22 +362,18 @@ WORDS and PREDICATE are for `lifestream-search--finish'."
     (process-put process 'lifestream-errors errors)
     (push process lifestream-search--processes)))
 
-(defun lifestream-search--read-errors (process)
-  "Return the error messages of PROCESS, and delete their buffer."
-  (let* ((errors (process-get process 'lifestream-errors))
-         (buffer (process-buffer errors)))
-    (while (accept-process-output errors 0.05))
-    (delete-process errors)
-    (prog1 (with-current-buffer buffer
-             (truncate-string-to-width (string-trim (buffer-string)) 200))
-      (kill-buffer buffer))))
+(defun lifestream-search--read-errors (errors)
+  "Return the messages that the process ERRORS gets."
+  (while (accept-process-output errors 0.05))
+  (with-current-buffer (process-buffer errors)
+    (truncate-string-to-width (string-trim (buffer-string)) 200)))
 
 (defun lifestream-search--finish (process buffer job words predicate)
   "Add what PROCESS found to BUFFER, and show all if it was the last one.
 JOB is what it ran; only documents that match PREDICATE are added.  WORDS
 were searched for."
   (let ((output (process-buffer process))
-        (errors (lifestream-search--read-errors process)))
+        (errors (process-get process 'lifestream-errors)))
     (unwind-protect
         (when (and (buffer-live-p buffer)
                    (memq process (buffer-local-value
@@ -342,22 +389,26 @@ were searched for."
                       (setq found nil failed nil))
                     ;; 1 means that nothing was found.
                     (when (and (null found) failed)
-                      (error "%s" errors))
+                      (error "%s" (lifestream-search--read-errors errors)))
                     (pcase-dolist (`(,document . ,matches) found)
                       (let ((doc (if provider
                                      (lifestream--live-doc provider document)
                                    document)))
                         (when (and (funcall predicate doc)
-                                   (not (lifestream--excluded-p
-                                         (lifestream-doc-file doc))))
+                                   (not (funcall lifestream-search--excluded
+                                                 (lifestream-doc-file doc))))
                           (lifestream-search--add doc matches)))))
                 (error (push (format "%s: %s" (car command)
                                      (error-message-string err))
                              lifestream-search--errors))))
             (setq lifestream-search--processes
                   (delq process lifestream-search--processes))
-            (unless lifestream-search--processes
+            (if lifestream-search--processes
+                (lifestream-search--show-soon words)
               (lifestream-search--show words))))
+      (let ((buffer (process-buffer errors)))
+        (delete-process errors)
+        (kill-buffer buffer))
       (kill-buffer output))))
 
 (defun lifestream-search--run (&rest _)
@@ -371,7 +422,8 @@ were searched for."
                (regexps (mapcar #'regexp-quote words))
                (inhibit-read-only t))
     (setq lifestream-search--found (make-hash-table :test #'equal)
-          lifestream-search--errors nil)
+          lifestream-search--errors nil
+          lifestream-search--excluded (lifestream--exclusion-test))
     (erase-buffer)
     (insert "\nSearching…\n")
     (let ((docs (cl-remove-if-not predicate (lifestream--candidates nil nil))))
@@ -382,7 +434,8 @@ were searched for."
           (lifestream-search--add doc nil)))
       (dolist (job (lifestream-search--jobs docs words))
         (lifestream-search--start job words predicate)))
-    (unless lifestream-search--processes
+    (if lifestream-search--processes
+        (lifestream-search--show-soon words)
       (lifestream-search--show words))))
 
 ;;;; Commands

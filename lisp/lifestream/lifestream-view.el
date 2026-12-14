@@ -254,14 +254,12 @@ If LIMIT is nil, return all."
                                       time (or limit lifestream--live-limit)
                                       lifestream--directory)))
     (setq live
-          (let ((excluded (make-hash-table :test #'equal)))
+          (let ((excluded (lifestream--exclusion-test)))
             (cl-remove-if
              (lambda (doc)
                (or (and lifestream--around
                         (< (lifestream-doc-time doc) (car lifestream--around)))
-                   ;; Many documents share few places.
-                   (with-memoization (gethash (lifestream-doc-file doc) excluded)
-                     (and (lifestream--excluded-p (lifestream-doc-file doc)) t))))
+                   (funcall excluded (lifestream-doc-file doc))))
              live)))
     (if live
         (sort (lifestream--merge live stored)

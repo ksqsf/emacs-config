@@ -243,13 +243,16 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
 
 (defun lifestream-agent-logs--regexp (words)
   "Return an extended regexp for lines of a log that may match WORDS.
-It looks for the longest word only, in a message of the user or agent."
+It looks for the longest word only, in a message of the user or agent.
+The word must be in a string that is the text of the message: logs are
+mostly output of tools, which takes long to read."
   (let* ((word (car (sort (copy-sequence words)
                           (lambda (a b) (> (length a) (length b))))))
          ;; As it is written inside of a JSON string.
          (json (substring (decode-coding-string (json-serialize word) 'utf-8)
                           1 -1)))
-    (concat "\"role\": ?\"(user|assistant)\".*"
+    (concat "\"role\": ?\"(user|assistant)\""
+            "(, ?\"content\": ?\"|.*\"text\": ?\")([^\"\\\\]|\\\\.)*"
             (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&" json))))
 
 (defun lifestream-agent-logs--message (entry)

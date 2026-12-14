@@ -1669,5 +1669,46 @@
         (insert "Warning: x\n[{\"a\": \"b" (string-to-multibyte "\xe4") "\"}]")
         (should (equal (lifestream-mail-read-json) '(((a . "b\N{REPLACEMENT CHARACTER}")))))))))
 
+(ert-deftest lifestream-search-shows-results-early ()
+  (require 'lifestream-search)
+  (lifestream-tests--with-env
+    (let ((provider (lifestream--provider 'eww))
+          (go (concat dir "go")) (inhibit-message t))
+      (lifestream-mode 1)
+      (lifestream-eww-mode 1)
+      (dolist (n '(1 2 3))
+        (lifestream-record 'eww "visit" (list :id (format "http://x/%d" n) :file "x"
+                                              :title (format "Zebra %d" n))))
+      (cl-letf (((lifestream-provider-search provider)
+                 (lambda (&rest _)
+                   (list (cons (list "sh" "-c" (format "until [ -e '%s' ]; do sleep 0.02; done" go))
+                               (lambda ()
+                                 (list (list (list :id "late" :title "Late" :file "x"
+                                                   :recorded t
+                                                   :time (+ 100 (float-time)))))))))))
+        (lifestream-search "zebra")
+        (with-timeout (5 (ert-fail "No early results"))
+          (while (not (string-search "Zebra 1" (buffer-string))) (sleep-for 0.01)))
+        (should lifestream-search--processes)
+        (should (string-search "Searching…" (buffer-string)))
+        ;; Moving is not undone when the rest arrives.
+        (lifestream-search-next 1)
+        (let ((title (lifestream-doc-title (lifestream--document-at-point))))
+          (write-region "" nil go)
+          (with-timeout (5 (ert-fail "Search did not finish"))
+            (while lifestream-search--processes (accept-process-output nil 0.01)))
+          (should (string-search "Late" (buffer-string)))
+          (should-not (string-search "Searching…" (buffer-string)))
+          (should (equal title (lifestream-doc-title (lifestream--document-at-point))))))
+      (kill-buffer "*lifestream: search*"))))
+
+(ert-deftest lifestream-exclusion-test-remembers ()
+  (let ((calls 0))
+    (cl-letf (((symbol-function 'lifestream--excluded-p)
+               (lambda (file) (cl-incf calls) (equal file "b"))))
+      (let ((test (lifestream--exclusion-test)))
+        (should (equal '(nil t nil t) (mapcar test '("a" "b" "a" "b"))))
+        (should (= calls 2))))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

@@ -659,6 +659,16 @@ The key used here for a file is always its name.")
                    (funcall rule file)))
                lifestream-exclude)))
 
+(defun lifestream--exclusion-test ()
+  "Return a function like `lifestream--excluded-p' that remembers files.
+Use it for many documents, as they share few places."
+  (let ((known (make-hash-table :test #'equal)))
+    (lambda (file)
+      (let ((value (gethash file known 'unknown)))
+        (if (eq value 'unknown)
+            (puthash file (and (lifestream--excluded-p file) t) known)
+          value)))))
+
 (defun lifestream--subject-file (subject)
   "Return the file or directory name of SUBJECT."
   (if (stringp subject) subject (plist-get subject :file)))
