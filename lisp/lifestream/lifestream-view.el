@@ -26,8 +26,6 @@
 
 ;;; Code:
 
-(require 'lifestream)
-
 ;;;; Viewer
 
 (defvar-local lifestream--as-of nil
