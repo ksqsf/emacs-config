@@ -29,6 +29,34 @@
     (setq magit-git-executable "/usr/local/bin/git"))
   (setq magit-tramp-pipe-stty-settings 'pty))
 
+;; Magit appearance
+(defun +magit-mix (foreground background)
+  "Return the color of BACKGROUND with a third of FOREGROUND, or nil.
+Both are faces' colors."
+  (let ((a (and (stringp foreground) (color-values-from-color-spec foreground)))
+        (b (and (stringp background) (color-values-from-color-spec background))))
+    (when (and a b)
+      (apply #'format "#%02x%02x%02x"
+             (cl-mapcar (lambda (x y) (/ (+ x y y) 3 256)) a b)))))
+
+(defun +magit-set-faces (&rest _)
+  "Make headings like those of `lifestream', and changed words stand out."
+  (when (facep 'magit-section-heading)
+    (set-face-attribute 'magit-section-heading nil :foreground 'unspecified
+                        :weight 'unspecified
+                        :inherit '(bold font-lock-keyword-face)))
+  (when (facep 'magit-diff-added)
+    (pcase-dolist (`(,refined . ,face) '((diff-refine-added . magit-diff-added)
+                                         (diff-refine-removed . magit-diff-removed)))
+      (when-let* ((color (+magit-mix (face-attribute face :foreground nil t)
+                                     (face-attribute face :background nil t))))
+        (set-face-attribute refined nil :background color)))))
+
+(with-eval-after-load 'magit-diff
+  (setq magit-diff-refine-hunk t)       ; only the selected hunk, to be fast
+  (+magit-set-faces))
+(add-hook 'enable-theme-functions #'+magit-set-faces)
+
 (use-package forge
   :after magit
   :config
