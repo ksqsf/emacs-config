@@ -1,0 +1,119 @@
+;;; lifestream-consult.el --- Recent documents in consult-buffer  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  ksqsf
+
+;; Author: ksqsf <i@ksqsf.moe>
+;; Keywords: convenience
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; This adds recent documents to `consult-buffer': mail, agent sessions, web
+;; pages, notes and so on.  Type "l SPC" there to see only these.  Files that
+;; `consult-buffer' offers anyway are left out.
+;;
+;; Lifestream loads this file after Consult.  To turn it off, set
+;; `lifestream-consult-buffer' to nil.
+
+;;; Code:
+
+(require 'lifestream)
+
+(defvar consult-buffer-sources)
+(defvar consult--buffer-display)
+(defvar recentf-list)
+
+(defcustom lifestream-consult-limit 100
+  "How many recent documents to look at for `consult-buffer'."
+  :group 'lifestream
+  :type 'natnum)
+
+(defcustom lifestream-consult-exclude-kinds '("commit")
+  "Kinds of documents not to offer in `consult-buffer'."
+  :group 'lifestream
+  :type '(repeat string))
+
+(defvar lifestream-consult--history nil)
+
+(defun lifestream-consult--documents ()
+  "Return the documents to offer, latest first."
+  (lifestream--flush-quietly)
+  (let ((known (make-hash-table :test #'equal)))
+    (dolist (file (append (bound-and-true-p recentf-list)
+                          (delq nil (mapcar #'buffer-file-name (buffer-list)))))
+      (puthash (expand-file-name file) t known))
+    (cl-remove-if
+     (lambda (doc)
+       (pcase-let ((`(,_ ,key ,kind ,file . ,_) doc))
+         (or (member kind lifestream-consult-exclude-kinds)
+             ;; Other documents can be in a file, but are not that file.
+             (and (or (equal key file)
+                      (when-let* ((provider (car (lifestream--parse-key key))))
+                        (lifestream-provider-locate provider)))
+                  (gethash file known)))))
+     (with-temp-buffer
+       (setq lifestream--limit lifestream-consult-limit
+             lifestream--visits t)
+       (take lifestream--limit (lifestream--past))))))
+
+(defun lifestream-consult--items ()
+  "Return the candidates, strings with the property `lifestream-document'."
+  (let ((seen (make-hash-table :test #'equal)))
+    (mapcar
+     (lambda (doc)
+       (pcase-let* ((`(,_ ,key ,kind ,file ,title . ,_) doc)
+                    (name (concat (lifestream--glyph kind key nil) " " title)))
+         ;; Consult finds the candidate by its text.
+         (when (gethash name seen)
+           (setq name (format "%s (%s)" name (abbreviate-file-name file))))
+         (let ((base name) (n 1))
+           (while (gethash name seen)
+             (setq name (format "%s <%d>" base (cl-incf n)))))
+         (puthash name t seen)
+         (propertize name 'lifestream-document doc)))
+     (lifestream-consult--documents))))
+
+(defun lifestream-consult--annotate (candidate)
+  "Return the time, kind and place of CANDIDATE."
+  (pcase-let ((`(,_ ,_ ,kind ,file ,_ ,time . ,_)
+               (get-text-property 0 'lifestream-document candidate)))
+    (format "%s  [%s] %s"
+            (format-time-string (if (= (time-to-days time) (time-to-days nil))
+                                    " %H:%M" "%d %b")
+                                time)
+            kind
+            (abbreviate-file-name file))))
+
+(defun lifestream-consult--open (candidate)
+  "Open CANDIDATE."
+  (lifestream--open (get-text-property 0 'lifestream-document candidate)
+                    consult--buffer-display))
+
+(defvar lifestream-consult-source
+  (list :name "Lifestream"
+        :narrow ?l
+        :category 'lifestream
+        :history 'lifestream-consult--history
+        :enabled (lambda () (and lifestream-consult-buffer lifestream-mode))
+        :items #'lifestream-consult--items
+        :annotate #'lifestream-consult--annotate
+        :action #'lifestream-consult--open)
+  "Source of recent documents for `consult-buffer'.")
+
+(with-eval-after-load 'consult
+  (add-to-list 'consult-buffer-sources 'lifestream-consult-source t))
+
+(provide 'lifestream-consult)
+;;; lifestream-consult.el ends here

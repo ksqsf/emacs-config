@@ -171,18 +171,21 @@
       (lifestream-tests--save b)
       (lifestream)
       (should (string-match-p "Today" (buffer-string)))
-      (should (equal b (lifestream--file-at-point)))
+      (should (equal b (lifestream--current-file
+                                 (lifestream--document-at-point))))
       (should-not (string-match-p " a " (buffer-string)))
       (lifestream-more)
       (should (string-match-p " a " (buffer-string)))
-      (should (equal b (lifestream--file-at-point)))
+      (should (equal b (lifestream--current-file
+                                 (lifestream--document-at-point))))
       (cl-letf (((symbol-function 'y-or-n-p) #'always)) (lifestream-forget))
       (should (equal (mapcar #'cadr (lifestream-tests--docs)) (list a)))
       (should (file-exists-p b))
       (lifestream-goto-date (encode-time 0 0 12 1 1 2000))
       (should (string-match-p "Nothing" (buffer-string)))
       (lifestream-goto-now)
-      (should (equal a (lifestream--file-at-point)))
+      (should (equal a (lifestream--current-file
+                                 (lifestream--document-at-point))))
       (delete-file a)
       (should-error (lifestream-open) :type 'user-error))))
 
@@ -203,7 +206,8 @@
       (should (equal "A 标题" (nth 4 (car (lifestream-tests--docs)))))
       (rename-file old new)
       (lifestream)
-      (should (equal new (lifestream--file-at-point)))
+      (should (equal new (lifestream--current-file
+                                 (lifestream--document-at-point))))
       (lifestream-tests--save new)
       (let ((docs (lifestream-tests--docs)))
         (should (= 1 (length docs)))
@@ -1046,6 +1050,38 @@
       ;; Gnus stands in.
       (lifestream-mu4e-mode -1)
       (should (equal (funcall send 'mu4e-compose-mode "1@x") '("gnus:<1@x>"))))))
+
+(defvar recentf-list)
+(defvar consult--buffer-display)
+
+(ert-deftest lifestream-consult ()
+  (require 'lifestream-consult)
+  (lifestream-tests--with-env
+    (lifestream-mode 1)
+    (lifestream-eww-mode 1)
+    (lifestream-git-mode 1)
+    (let* ((a (expand-file-name "a.txt" dir))
+           (b (expand-file-name "b.txt" dir))
+           (recentf-list nil)
+           (consult--buffer-display #'set-buffer))
+      (lifestream-tests--save a)
+      (lifestream-tests--save b)
+      (kill-buffer (get-file-buffer b))
+      (lifestream-record 'eww "visit" '(:id "http://x/1" :file "x" :title "Page"))
+      (lifestream-record 'eww "visit" '(:id "http://x/2" :file "x" :title "Page"))
+      (lifestream-record 'eww "visit" '(:id "http://x/3" :file "x" :title "Page"))
+      (lifestream-record 'git "x" '(:id "123" :kind "commit" :title "Commit"))
+      (let ((items (lifestream-consult--items)))
+        ;; The open file and the commit are left out; names are unique.
+        (should (= 4 (length (delete-dups (copy-sequence items)))))
+        (should (equal "✎ b.txt" (substring-no-properties (car (last items)))))
+        (should (string-search "[web] x" (lifestream-consult--annotate (car items))))
+        (with-temp-buffer
+          (lifestream-consult--open (car (last items)))
+          (should (equal b (buffer-file-name))))
+        (kill-buffer (get-file-buffer b))
+        (setq recentf-list (list b))
+        (should (= 3 (length (lifestream-consult--items))))))))
 
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

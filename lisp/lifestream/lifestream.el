@@ -49,6 +49,9 @@
 ;;
 ;; To write another one, see `lifestream-defprovider'.
 ;;
+;; If you use Consult, `consult-buffer' offers recent documents, too; see
+;; `lifestream-consult-buffer'.
+;;
 ;; In the stream, `/' narrows it; see `lifestream-filter'.  A narrowed stream
 ;; can be saved, as a bookmark.  `a' shows what else was going on around the
 ;; time of a document, `h' its history, and `S' summarizes the stream.
@@ -1647,20 +1650,30 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
     (goto-char (point-min))
     (forward-line 4)))
 
+;;;; Consult
+
+(defcustom lifestream-consult-buffer t
+  "Whether `consult-buffer' offers the documents that were used recently.
+This works while `lifestream-mode' is on."
+  :type 'boolean)
+
+(with-eval-after-load 'consult
+  (require 'lifestream-consult nil t))
+
 ;;;; Opening documents
 
-(defun lifestream--file-at-point ()
-  "Return the current file name of the document at point."
-  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) (lifestream--document-at-point))
+(defun lifestream--current-file (doc)
+  "Return the current file name of DOC."
+  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) doc)
                (`(,provider . ,id) (lifestream--parse-key key))
                (locate (and provider (lifestream-provider-locate provider))))
     (cond ((file-exists-p file) file)
           ((and locate (funcall locate id)))
           (t (user-error "No longer exists: %s" (abbreviate-file-name file))))))
 
-(defun lifestream--open (display)
-  "Open the document at point, showing its buffer with function DISPLAY."
-  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) (lifestream--document-at-point))
+(defun lifestream--open (doc display)
+  "Open DOC, showing its buffer with function DISPLAY."
+  (pcase-let* ((`(,_ ,key ,_ ,file . ,_) doc)
                (`(,provider . ,id) (lifestream--parse-key key))
                (open (and provider (lifestream-provider-open provider)))
                (result (and open (funcall open id file))))
@@ -1671,17 +1684,18 @@ Return a list of (START END ACTION COUNT).  Do not group across days."
            (goto-char result))
           ((not result)
            (funcall display
-                    (find-file-noselect (lifestream--file-at-point)))))))
+                    (find-file-noselect (lifestream--current-file doc)))))))
 
 (defun lifestream-open ()
   "Open the document at point."
   (interactive nil lifestream-view-mode lifestream-history-mode)
-  (lifestream--open #'pop-to-buffer-same-window))
+  (lifestream--open (lifestream--document-at-point) #'pop-to-buffer-same-window))
 
 (defun lifestream-open-other-window ()
   "Open the document at point in another window."
   (interactive nil lifestream-view-mode lifestream-history-mode)
-  (lifestream--open #'switch-to-buffer-other-window))
+  (lifestream--open (lifestream--document-at-point)
+                    #'switch-to-buffer-other-window))
 
 (declare-function org-read-date "org")
 
