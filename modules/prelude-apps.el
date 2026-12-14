@@ -232,7 +232,6 @@
   :hook (after-init . lifestream-mode)
   :config
   (setq lifestream-providers t
-        lifestream-terminal-function #'lifestream-terminal-ghostel)
-  (defalias 'life 'lifestream))
+        lifestream-terminal-function #'lifestream-terminal-ghostel))
 
 (provide 'prelude-apps)
