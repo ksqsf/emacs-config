@@ -44,7 +44,8 @@ Both are faces' colors."
   (when (facep 'magit-section-heading)
     (set-face-attribute 'magit-section-heading nil :foreground 'unspecified
                         :weight 'unspecified
-                        :inherit '(bold font-lock-keyword-face)))
+                        :inherit '(bold font-lock-keyword-face))
+    (set-face-attribute 'magit-section-child-count nil :inherit 'shadow))
   (when (facep 'magit-diff-added)
     (pcase-dolist (`(,refined . ,face) '((diff-refine-added . magit-diff-added)
                                          (diff-refine-removed . magit-diff-removed)))
@@ -52,9 +53,102 @@ Both are faces' colors."
                                      (face-attribute face :background nil t))))
         (set-face-attribute refined nil :background color)))))
 
+(defvar +magit-file-status
+  '(("modified" "●" warning) ("new file" "+" success) ("deleted" "−" error)
+    ("renamed" "→" font-lock-function-name-face)
+    ("copied" "→" font-lock-function-name-face)
+    ("typechange" "●" warning) ("unmerged" "‼" error))
+  "Symbols and faces for the states of files.")
+
+(defun +magit-format-file (_kind file face &optional status orig)
+  "Return FILE with a symbol for STATUS, an icon, and the directory dimmed.
+FACE is for the name of the file, which was ORIG before it was renamed."
+  (let* ((known (cdr (assoc status +magit-file-status)))
+         (path (directory-file-name file))
+         (dir (file-name-directory path))
+         (icon (ignore-errors (if (directory-name-p file)
+                                  (nerd-icons-icon-for-dir path)
+                                (nerd-icons-icon-for-file path)))))
+    (concat (cond (known (propertize (concat (car known) " ") 'font-lock-face (cadr known)))
+                  (status (propertize (concat status " ") 'font-lock-face 'shadow)))
+            (and (stringp icon)
+                 (propertize (concat (substring-no-properties icon) " ")
+                             'font-lock-face (or (get-text-property 0 'face icon) 'shadow)))
+            (and orig (propertize (concat orig " → ") 'font-lock-face 'shadow))
+            (and dir (propertize dir 'font-lock-face 'shadow))
+            (propertize (substring file (length dir)) 'font-lock-face face))))
+
+(defun +magit-wash-hunk (wash &rest args)
+  "Call WASH with ARGS, and show the line number in place of the ranges."
+  (let ((start (point)))
+    (prog1 (apply wash args)
+      (+magit-number-lines start (point))
+      (save-excursion
+        (goto-char start)
+        (when (looking-at "@@ -[0-9,]+ \\+\\([0-9]+\\)[0-9,]* @@")
+          ;; The text stays, as Magit makes patches of it.
+          (put-text-property start (match-end 0) 'display
+                             (format " %s " (match-string 1))))))))
+
+(defun +magit-number-lines (start end)
+  "Show line numbers for the hunk from START to END.
+These are numbers in the new version, and for removed lines in the old."
+  (save-excursion
+    (goto-char start)
+    (when (looking-at "@@ -\\([0-9]+\\)[0-9,]* \\+\\([0-9]+\\)")
+      (let ((old (string-to-number (match-string 1)))
+            (new (string-to-number (match-string 2))))
+        (forward-line)
+        (while (< (point) end)
+          (let* ((type (char-after))
+                 (number (pcase type
+                           (?- (prog1 old (setq old (1+ old))))
+                           (?\\ nil)
+                           (_ (prog1 new
+                                (unless (eq type ?+) (setq old (1+ old)))
+                                (setq new (1+ new)))))))
+            (unless (eolp)
+              ;; See also `+magit-hide-display'.
+              (put-text-property
+               (point) (1+ (point)) 'display
+               (concat (propertize (if number (format "%5d " number) "      ")
+                                   'face (pcase type (?- 'error) (?+ 'success) (_ 'shadow)))
+                       (char-to-string type)))))
+          (forward-line))))))
+;; This runs for every line of a diff.
+(unless (compiled-function-p (symbol-function '+magit-number-lines))
+  (byte-compile '+magit-number-lines))
+
+(defun +magit-hide-display (section)
+  "Hide the line numbers at the start of the folded SECTION, too.
+Emacs shows `display' properties where hidden text starts."
+  (when-let* ((start (oref section content)))
+    (dolist (overlay (overlays-at start))
+      (when (and (overlay-get overlay 'invisible)
+                 (= (overlay-start overlay) start))
+        (overlay-put overlay 'display "")))))
+
+(defun +magit-dim-labels (insert &rest args)
+  "Call INSERT with ARGS, and dim the labels of the headers it inserts."
+  (let ((start (point)))
+    (prog1 (apply insert args)
+      (save-excursion
+        (let ((end (point)))
+          (goto-char start)
+          (while (re-search-forward "^[A-Z][a-z]+: +" end t)
+            (put-text-property (match-beginning 0) (match-end 0)
+                               'font-lock-face 'shadow)))))))
+
 (with-eval-after-load 'magit-diff
-  (setq magit-diff-refine-hunk t)       ; only the selected hunk, to be fast
+  (setq magit-diff-refine-hunk t        ; only the selected hunk, to be fast
+        magit-format-file-function #'+magit-format-file)
+  (advice-add 'magit-diff-wash-hunk :around #'+magit-wash-hunk)
+  (advice-add 'magit-section-hide :after #'+magit-hide-display)
   (+magit-set-faces))
+(with-eval-after-load 'magit-status
+  ;; Ages of commits at the right.
+  (setq magit-status-margin '(t age-abbreviated magit-log-margin-width nil 18))
+  (advice-add 'magit-insert-status-headers :around #'+magit-dim-labels))
 (add-hook 'enable-theme-functions #'+magit-set-faces)
 
 (use-package forge
