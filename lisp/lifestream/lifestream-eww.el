@@ -56,7 +56,8 @@
   :glyph "◍"
   :events '((eww-after-render-hook visit lifestream-eww--describe))
   :describe-buffer #'lifestream-eww--describe
-  :open #'lifestream-eww--open)
+  :open #'lifestream-eww--open
+  :link (lambda (url _host) url))
 
 (provide 'lifestream-eww)
 ;;; lifestream-eww.el ends here

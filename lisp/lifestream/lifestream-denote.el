@@ -56,7 +56,8 @@ Do nothing until Denote is loaded."
   "Make Lifestream recognize Denote notes."
   :kind "note"
   :describe-file #'lifestream-denote--describe
-  :locate #'lifestream-denote--locate)
+  :locate #'lifestream-denote--locate
+  :link (lambda (id _file) (concat "denote:" id)))
 
 (provide 'lifestream-denote)
 ;;; lifestream-denote.el ends here

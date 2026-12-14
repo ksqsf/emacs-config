@@ -16,7 +16,10 @@
 (require 'lifestream-eww)
 (require 'lifestream-git)
 (require 'lifestream-org)
+(require 'lifestream-summary)
 (require 'lifestream-gnus)
+(require 'lifestream-mu4e)
+(require 'lifestream-notmuch)
 (require 'lifestream-org-agenda)
 (require 'lifestream-terminal)
 
@@ -313,13 +316,13 @@
         (setq lifestream-tests--hook nil)
         (set 'lifestream-test-mode nil)))))
 
-(ert-deftest lifestream-gnus-names ()
-  (should (equal "Ann" (lifestream-gnus--name "Ann <a@x.org>, Bob <b@x.org>")))
-  (should (equal "山田 太郎" (lifestream-gnus--name "山田 太郎 <t@x.org>")))
-  (should (equal "Doe, J" (lifestream-gnus--name "\"Doe, J\" <j@x.org>")))
-  (should (equal "a@x.org" (lifestream-gnus--name "<a@x.org>, b@x.org")))
-  (should (equal "a@x.org" (lifestream-gnus--name "a@x.org")))
-  (should (equal "?" (lifestream-gnus--name nil))))
+(ert-deftest lifestream-mail-names ()
+  (should (equal "Ann" (lifestream-mail-name "Ann <a@x.org>, Bob <b@x.org>")))
+  (should (equal "山田 太郎" (lifestream-mail-name "山田 太郎 <t@x.org>")))
+  (should (equal "Doe, J" (lifestream-mail-name "\"Doe, J\" <j@x.org>")))
+  (should (equal "a@x.org" (lifestream-mail-name "<a@x.org>, b@x.org")))
+  (should (equal "a@x.org" (lifestream-mail-name "a@x.org")))
+  (should (equal "?" (lifestream-mail-name nil))))
 
 (ert-deftest lifestream-gnus-read-send-open ()
   (lifestream-tests--with-env
@@ -513,6 +516,13 @@
       (funcall commit "Second" 2000 "me@x.org")
       (should (equal (funcall titles nil 9) '("f" "Second" "First 提交")))
       (should (equal (funcall titles (- now 2100.0) 9) '("First 提交")))
+      ;; A commit that was replaced, but is still on another branch.
+      (lifestream-tests--git repo "branch" "old")
+      (lifestream-tests--git repo "commit" "--amend" "--allow-empty" "-m" "Second")
+      (should (equal (funcall titles nil 9) '("f" "Second" "First 提交")))
+      (let ((lifestream-git-all-branches t))
+        (should (equal (funcall titles nil 9)
+                       '("f" "Second" "Second" "First 提交"))))
       ;; One more than the limit says that there is more.
       (should (equal (funcall titles nil 1) '("f" "Second")))
       (let ((lifestream-git-author nil))
@@ -734,6 +744,186 @@
             (bookmark-jump "A")
             (should (equal (buffer-name) "*lifestream: A*")))
         (kill-buffer "*lifestream: A*")))))
+
+(defun lifestream-tests--add (time action kind file title)
+  "Queue an event for a made-up document."
+  (push (list time action (list :key (concat "t:" title) :kind kind
+                                :file file :title title))
+        lifestream--queue))
+
+(defun lifestream-tests--sort-queue ()
+  "Put the queue in order, as recording would."
+  (setq lifestream--queue (sort lifestream--queue
+                                (lambda (a b) (> (car a) (car b))))))
+
+(ert-deftest lifestream-around-and-history ()
+  (lifestream-tests--with-env
+    (let ((noon (+ (lifestream--day-start -3) 43200)))
+      (lifestream-tests--add noon "visit" "mail" "INBOX" "Email")
+      (lifestream-tests--add (- noon 1800) "save" "file" "/src/a" "near")
+      (lifestream-tests--add (+ noon 5400) "save" "file" "/src/b" "far")
+      (dolist (minutes '(0 1 2 100))
+        (lifestream-tests--add (+ (lifestream--day-start -1) 36000 (* 60 minutes))
+                               "save" "file" "/src/a" "near"))
+      (lifestream-tests--sort-queue)
+      (lifestream)
+      (search-forward "Email")
+      (lifestream-around (lifestream--time-at-point))
+      (unwind-protect
+          (progn
+            ;; The document is shown as it was then, despite later events.
+            (should (equal '("Email" "near")
+                           (mapcar (lambda (doc) (nth 4 doc)) (lifestream--past))))
+            (should (equal '(0 1) (mapcar (lambda (doc) (nth 6 doc))
+                                          (lifestream--past))))
+            (should (equal "Email" (nth 4 (lifestream--document-at-point))))
+            (lifestream-around-more)
+            (should (string-search "far" (buffer-string)))
+            (lifestream-around-less)
+            (lifestream-around-less)
+            (should (string-search "near" (buffer-string)))
+            (should-error (lifestream-save-stream "x") :type 'user-error))
+        (kill-buffer))
+      (lifestream)
+      (should-error (lifestream-around-more) :type 'user-error)
+      (goto-char (point-min))
+      (search-forward "near")
+      (lifestream-history)
+      (unwind-protect
+          (progn
+            (should (string-search "5 events on 2 days" (buffer-string)))
+            (should (string-match-p "10:00–10:02 +save ×3" (buffer-string)))
+            (should (string-match-p "11:40 +save\n" (buffer-string)))
+            (should (string-match-p "11:30 +save\n" (buffer-string)))
+            (search-forward "11:30")
+            (should (= (- noon 1800) (lifestream--time-at-point)))
+            (lifestream-around (lifestream--time-at-point))
+            (should (string-search "Email" (buffer-string)))
+            (kill-buffer "*lifestream: around*"))
+        (kill-buffer "*lifestream: history*")))))
+
+(ert-deftest lifestream-summary ()
+  (require 'ol)
+  (lifestream-tests--with-env
+    (let ((project-find-functions nil) (kill-ring nil)
+          (interprogram-cut-function nil) (inhibit-message t)
+          (at (lambda (days) (+ (lifestream--day-start days) 43200))))
+      (make-directory (expand-file-name "p/" dir))
+      (let ((a (expand-file-name "p/a" dir)))
+        (lifestream-tests--add (funcall at -20) "save" "file" a "a")
+        (lifestream-tests--add (funcall at -2) "save" "file" a "a")
+        (lifestream-tests--add (funcall at -1) "save" "file" a "a")
+        (dotimes (i 5)
+          (lifestream-tests--add (+ i (funcall at -1)) "input" "agent" "/q/" "bot"))
+        (push (list (funcall at -1) "visit" (expand-file-name "p/r [1]" dir))
+              lifestream--queue)
+        (lifestream-tests--add (funcall at -1) "done" "done" "/q/x.org" "Task")
+        (lifestream-tests--sort-queue))
+      (lifestream)
+      (lifestream-filter "since:3d")
+      (save-window-excursion
+        (lifestream-summarize)
+        (unwind-protect
+            (let* ((sections (nth 2 lifestream-summary--data))
+                   (rows (lambda (title)
+                           (mapcar (lambda (row)
+                                     (list (lifestream-summary-row-text row)
+                                           (lifestream-summary-row-detail row)))
+                                   (cdr (assoc title sections))))))
+              ;; Only the events since then count.
+              (should (string-search "4 documents · activity ×8 on 2 days"
+                                     (nth 1 lifestream-summary--data)))
+              ;; More days come before more activity.
+              (should (equal (funcall rows "Projects")
+                             '(("p" "2 documents · ×2 · 2 days")
+                               ("q" "2 documents · ×6"))))
+              (should (equal (mapcar #'cadr (funcall rows "Over time"))
+                             '("4 documents · ×7" "1 document · ×1")))
+              (should (equal (caar (funcall rows "Done")) "Task"))
+              (should (equal (funcall rows "Most active")
+                             '(("a" "×2 · 2 days") ("bot" "×5") ("Task" "×1"))))
+              (should (equal (funcall rows "Only visited") '(("r [1]" nil))))
+              (lifestream-summary-copy)
+              (let ((text (current-kill 0)))
+                (should (string-search "- Projects\n  - p (2 documents" text))
+                (should (string-match-p "\\[\\[file:.*p/r .*\\]\\]" text)))
+              ;; Lines lead to the stream behind them.
+              (goto-char (point-min))
+              (search-forward "agent")
+              (lifestream-summary-open)
+              (should (equal lifestream--filter "since:3d kind:agent"))
+              (should (string-search "bot" (buffer-string)))
+              (kill-buffer)
+              (switch-to-buffer "*lifestream: summary*")
+              (goto-char (point-min))
+              (search-forward "█")
+              (lifestream-summary-open)
+              (should (equal lifestream--filter
+                             (format-time-string "on:%F" (funcall at -1))))
+              (kill-buffer))
+          (kill-buffer "*lifestream: summary*")))
+      ;; Longer times are divided into weeks or months.
+      (lifestream-tests--add (funcall at -70) "save" "file" "/o" "old")
+      (lifestream--flush)
+      (lifestream)
+      (save-window-excursion
+        (lifestream-summarize)
+        (let ((rows (cdr (assoc "Over time" (nth 2 lifestream-summary--data)))))
+          (should (<= 3 (length rows) 5))
+          (dolist (row rows)
+            (should (string-match-p "\\`since:[-0-9]+ until:[-0-9]+\\'"
+                                    (lifestream-summary-row-filter row)))))
+        (kill-buffer))
+      (lifestream-filter "nothing")
+      (save-window-excursion
+        (lifestream-summarize)
+        (should (string-search "Nothing to summarize" (buffer-string)))
+        (should-error (lifestream-summary-copy) :type 'user-error)
+        (kill-buffer)))))
+
+(ert-deftest lifestream-hooks-keep-their-defaults ()
+  (let ((hook 'lifestream-tests--late-hook) (lifestream--pending-hooks nil)
+        (after-load-functions nil))
+    (unwind-protect
+        (progn
+          (lifestream--add-hook hook 'mine)
+          (should-not (boundp hook))
+          (lifestream--add-pending-hooks)
+          (should after-load-functions)
+          (eval `(defcustom ,hook '(theirs) "Test." :type 'hook :group 'lifestream)
+                t)
+          (lifestream--add-pending-hooks)
+          (should (equal (symbol-value hook) '(mine theirs)))
+          (should-not after-load-functions)
+          (lifestream--remove-hook hook 'mine)
+          (should (equal (symbol-value hook) '(theirs)))
+          (makunbound hook)
+          (lifestream--add-hook hook 'mine)
+          (lifestream--remove-hook hook 'mine)
+          (should-not lifestream--pending-hooks))
+      (makunbound hook))))
+
+(ert-deftest lifestream-mail-is-recorded-once ()
+  (lifestream-tests--with-env
+    (require 'message)
+    (lifestream-mode 1)
+    (let ((send (lambda (mode id)
+                  (with-temp-buffer
+                    (insert "To: Ann <a@x.org>\nSubject: Hi\nMessage-ID: <" id
+                            ">\n" mail-header-separator "\n")
+                    (setq major-mode mode)
+                    (run-hooks 'message-sent-hook)
+                    (mapcar (lambda (event) (plist-get (nth 2 event) :key))
+                            (prog1 lifestream--queue
+                              (setq lifestream--queue nil)))))))
+      (dolist (name '(gnus mu4e notmuch))
+        (funcall (lifestream--provider-mode name) 1))
+      (should (equal (funcall send 'mu4e-compose-mode "1@x") '("mu4e:1@x")))
+      (should (equal (funcall send 'notmuch-message-mode "1@x") '("notmuch:1@x")))
+      (should (equal (funcall send 'message-mode "1@x") '("gnus:<1@x>")))
+      ;; Gnus stands in.
+      (lifestream-mu4e-mode -1)
+      (should (equal (funcall send 'mu4e-compose-mode "1@x") '("gnus:<1@x>"))))))
 
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here

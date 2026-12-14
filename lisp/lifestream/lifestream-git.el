@@ -39,6 +39,13 @@ repository."
                  (const :tag "Everyone's" nil)
                  (string :tag "Part of author name or email")))
 
+(defcustom lifestream-git-all-branches nil
+  "Whether to show the commits of all local branches.
+If nil, show only those of the branch that is checked out.  Other branches
+often hold old versions of commits that were rebased."
+  :group 'lifestream
+  :type 'boolean)
+
 (defcustom lifestream-git-days 365
   "Show commits made at most this many days before the time shown.
 In large repositories, looking further for your commits takes long."
@@ -72,7 +79,8 @@ In large repositories, looking further for your commits takes long."
                        (format "<%s>" (string-trim email)))
                    lifestream-git-author))
          (output (apply #'lifestream-git--call root
-                        `("--no-pager" "log" "--branches" "HEAD"
+                        `("--no-pager" "log" "HEAD"
+                          ,@(and lifestream-git-all-branches '("--branches"))
                           "--no-merges" "--no-show-signature" "--no-color"
                           "--format=%H %ct %s" "-z"
                           ,(format "--max-count=%d" limit)

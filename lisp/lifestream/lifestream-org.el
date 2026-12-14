@@ -139,7 +139,12 @@ Unlike `org-find-olp', allow links in headings, and duplicate headings."
             (org-clock-out-hook "clock-out" lifestream-org--clock-out)
             (org-capture-after-finalize-hook "capture"
                                              lifestream-org--captured))
-  :open #'lifestream-org--open)
+  :open #'lifestream-org--open
+  :link (lambda (id file)
+          (pcase (car (read-from-string id))
+            (`(id ,id) (concat "id:" id))
+            (`(path . ,path) (format "file:%s::*%s" (abbreviate-file-name file)
+                                     (car (last path)))))))
 
 (provide 'lifestream-org)
 ;;; lifestream-org.el ends here

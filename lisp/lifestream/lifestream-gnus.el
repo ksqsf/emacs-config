@@ -31,46 +31,19 @@
 ;;; Code:
 
 (require 'lifestream)
+(require 'lifestream-mail)
 (require 'subr-x)
 
 (declare-function gnus-find-method-for-group "gnus" (group &optional info))
 (declare-function mail-header-from "nnheader" (header))
 (declare-function mail-header-id "nnheader" (header))
 (declare-function mail-header-subject "nnheader" (header))
-(declare-function message-fetch-field "message" (header &optional first))
-(declare-function message-narrow-to-headers "message" ())
 (declare-function nnselect-article-group "nnselect" (article))
 (declare-function org-gnus-follow-link "ol-gnus" (&optional group article))
 (defvar gnus-article-buffer)
 (defvar gnus-article-current)
 (defvar gnus-current-headers)
 (defvar gnus-summary-buffer)
-
-(defconst lifestream-gnus--sent "(sent)"
-  "Place of sent messages whose group is not known.")
-
-(defun lifestream-gnus--name (addresses)
-  "Return the first name, or else address, in the header value ADDRESSES.
-ADDRESSES is already decoded, so a name may contain characters that the
-parsers for raw headers do not accept."
-  (let ((addresses (string-trim (or addresses ""))))
-    (cond ((string-match "\\`\"\\([^\"]+\\)\"[ \t\n]*<" addresses)
-           (match-string 1 addresses))
-          ((string-match "\\`\\([^\"<,]*[^\"<, \t\n]\\)[ \t\n]*<" addresses)
-           (match-string 1 addresses))
-          ((string-match "\\`<?\\([^<>, \t\n]+\\)" addresses)
-           (match-string 1 addresses))
-          (t "?"))))
-
-(defun lifestream-gnus--document (id subject arrow person group)
-  "Describe the message with ID and SUBJECT in GROUP.
-ARROW says whether it came from or went to PERSON."
-  (when (and id (not (string-empty-p id)))
-    (list :id id
-          :file group
-          :title (format "%s %s %s"
-                         (if (member subject '(nil "")) "(no subject)" subject)
-                         arrow (lifestream-gnus--name person)))))
 
 (defun lifestream-gnus--current-article ()
   "Describe the article that Gnus is showing."
@@ -84,27 +57,20 @@ ARROW says whether it came from or went to PERSON."
          (when (and (natnump number)
                     (eq 'nnselect (car (gnus-find-method-for-group group))))
            (setq group (or (nnselect-article-group number) group)))
-         (lifestream-gnus--document (mail-header-id gnus-current-headers)
-                                    (mail-header-subject gnus-current-headers)
-                                    "←"
-                                    (mail-header-from gnus-current-headers)
+         (lifestream-mail-document (mail-header-id gnus-current-headers)
+                                   (mail-header-subject gnus-current-headers)
+                                   "←"
+                                    (lifestream-mail-name
+                                     (mail-header-from gnus-current-headers))
                                     group))))))
 
 (defun lifestream-gnus--sent-message ()
-  "Describe the message that was just sent from the current buffer."
-  (save-excursion
-    (save-restriction
-      (message-narrow-to-headers)
-      (lifestream-gnus--document
-       (message-fetch-field "Message-ID")
-       (message-fetch-field "Subject")
-       "→"
-       (or (message-fetch-field "To") (message-fetch-field "Newsgroups"))
-       (or (message-fetch-field "Gcc") lifestream-gnus--sent)))))
+  "Describe the message that was just sent, unless by another mail program."
+  (lifestream-mail-sent 'gnus))
 
 (defun lifestream-gnus--open (id group)
   "Show the message with ID in GROUP, starting Gnus if needed."
-  (when (equal group lifestream-gnus--sent)
+  (when (equal group lifestream-mail-sent-place)
     (user-error "The group of this sent message is not known"))
   (require 'ol-gnus)
   (org-gnus-follow-link group id)
@@ -117,7 +83,10 @@ ARROW says whether it came from or went to PERSON."
   :glyph "✉"
   :events '((gnus-article-prepare-hook visit lifestream-gnus--current-article)
             (message-sent-hook "send" lifestream-gnus--sent-message))
-  :open #'lifestream-gnus--open)
+  :open #'lifestream-gnus--open
+  :link (lambda (id group)
+          (unless (equal group lifestream-mail-sent-place)
+            (format "gnus:%s#%s" group (string-trim id "<" ">")))))
 
 (provide 'lifestream-gnus)
 ;;; lifestream-gnus.el ends here

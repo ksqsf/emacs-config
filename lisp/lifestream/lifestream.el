@@ -39,6 +39,8 @@
 ;; - `lifestream-terminal-mode' adds terminals, and agents run in them.
 ;; - `lifestream-agent-shell-mode' adds agent-shell sessions.
 ;; - `lifestream-gnus-mode' adds mail and news read or sent with Gnus.
+;; - `lifestream-mu4e-mode' and `lifestream-notmuch-mode' do so for mail in
+;;   those programs.
 ;; - `lifestream-git-mode' shows your commits.
 ;; - `lifestream-elfeed-mode' adds feed entries.
 ;; - `lifestream-eww-mode' adds web pages.
@@ -48,7 +50,8 @@
 ;; To write another one, see `lifestream-defprovider'.
 ;;
 ;; In the stream, `/' narrows it; see `lifestream-filter'.  A narrowed stream
-;; can be saved, as a bookmark.
+;; can be saved, as a bookmark.  `a' shows what else was going on around the
+;; time of a document, `h' its history, and `S' summarizes the stream.
 ;;
 ;; Recording only pushes onto a queue.  Documents are described and
 ;; written to the database in batches, when Emacs is idle.
@@ -73,7 +76,7 @@
   :type 'file)
 
 (defconst lifestream--included-providers
-  '(denote terminal agent-shell git gnus elfeed eww org org-agenda)
+  '(denote terminal agent-shell git gnus mu4e notmuch elfeed eww org org-agenda)
   "Names of the providers that come with Lifestream.")
 
 (defcustom lifestream-providers nil
@@ -136,6 +139,10 @@ If nil, do not show the future until you ask for it.
 The future comes from providers such as `lifestream-org-agenda-mode'."
   :type '(choice natnum (const :tag "Hide the future" nil)))
 
+(defcustom lifestream-around-minutes 60
+  "Minutes before and after a document that `lifestream-around' shows."
+  :type 'natnum)
+
 (defcustom lifestream-kind-glyphs '(("agent" . "✦") ("done" . "✔"))
   "Alist from kinds of documents to the string that marks them.
 This overrides the glyphs of providers.  Documents without any glyph are
@@ -166,7 +173,7 @@ your conversation.  If nil, show the start of the session ID instead."
                (:constructor lifestream--make-provider)
                (:copier nil))
   "A source of documents.  See `lifestream-defprovider'."
-  name kind glyph describe-buffer describe-file events past future open locate
+  name kind glyph describe-buffer describe-file events past future open locate link
   enable disable timer)
 
 (defvar lifestream--providers nil
@@ -211,10 +218,13 @@ only reported as messages.
                     if it displayed one itself, or nil to visit :file
   :locate           function called with the :id of a document whose file
                     is gone, returning the new file name or nil
+  :link             function called with the :id and :file of a document,
+                    returning the target of an Org link to it, or nil
   :enable, :disable functions without arguments, for anything else
 
 While the provider is on, each FUNCTION in :events runs on HOOK, with the
 arguments of HOOK, and describes the document that ACTION happened to.
+HOOK must be a variable that some package defines; it need not be loaded.
 ACTION is a string.  It can also be the symbol `visit': then FUNCTION
 runs without arguments in the buffer of the selected window,
 `lifestream-visit-delay' seconds after the last time HOOK ran, and
@@ -289,6 +299,34 @@ If that one is on, move its hooks over, so files can be reloaded."
     (when enabled (lifestream--toggle-provider name t))
     name))
 
+(defvar lifestream--pending-hooks nil
+  "List of (HOOK . FUNCTION) to add once HOOK is defined.")
+
+(defun lifestream--add-hook (hook function)
+  "Add FUNCTION to HOOK, but not before HOOK is defined.
+Otherwise `defcustom' would find a value and not set the default one, so
+the package that HOOK belongs to would lose its own functions."
+  (if (boundp hook)
+      (add-hook hook function)
+    (cl-pushnew (cons hook function) lifestream--pending-hooks :test #'equal)
+    (add-hook 'after-load-functions #'lifestream--add-pending-hooks)))
+
+(defun lifestream--remove-hook (hook function)
+  "Undo `lifestream--add-hook' for HOOK and FUNCTION."
+  (setq lifestream--pending-hooks
+        (delete (cons hook function) lifestream--pending-hooks))
+  (when (boundp hook) (remove-hook hook function)))
+
+(defun lifestream--add-pending-hooks (&rest _)
+  "Add the functions whose hooks are defined by now."
+  (dolist (pending lifestream--pending-hooks)
+    (when (boundp (car pending))
+      (add-hook (car pending) (cdr pending))
+      (setq lifestream--pending-hooks
+            (remq pending lifestream--pending-hooks))))
+  (unless lifestream--pending-hooks
+    (remove-hook 'after-load-functions #'lifestream--add-pending-hooks)))
+
 (defun lifestream--toggle-provider (name on)
   "Install the hooks of the provider called NAME if ON, else remove them."
   (let ((provider (lifestream--provider name)))
@@ -297,7 +335,7 @@ If that one is on, move its hooks over, so files can be reloaded."
       ;; A named function can be recognized, and removed, in the hook.
       (let ((handler (intern (format "lifestream--%s-on-%s" name hook))))
         (if (not on)
-            (remove-hook hook handler)
+            (lifestream--remove-hook hook handler)
           (defalias handler
             (if (eq action 'visit)
                 (lambda (&rest _)
@@ -307,7 +345,7 @@ If that one is on, move its hooks over, so files can be reloaded."
                   (with-demoted-errors "Lifestream: %S"
                     (lifestream-record name action (apply function args))))
                 nil)))
-          (add-hook hook handler))))
+          (lifestream--add-hook hook handler))))
     (when (lifestream-provider-timer provider)
       (cancel-timer (lifestream-provider-timer provider))
       (setf (lifestream-provider-timer provider) nil))
@@ -380,6 +418,16 @@ The value is absolute and ends in a slash."
     (if-let* ((project (project-current nil directory)))
         (file-name-as-directory (expand-file-name (project-root project)))
       directory)))
+
+(defun lifestream-visible (function)
+  "Return the first non-nil value of FUNCTION in the visible buffers.
+FUNCTION is called without arguments in the buffer of each window of the
+selected frame, starting with the selected one.  This helps to describe
+what is shown next to a list that stays selected."
+  (cl-some (lambda (window)
+             (with-current-buffer (window-buffer window)
+               (funcall function)))
+           (window-list nil 'no-minibuffer (selected-window))))
 
 (defun lifestream-agent-document (program session title)
   "Describe a session of the coding agent PROGRAM in the current buffer.
@@ -720,10 +768,14 @@ stop recording for a while."
 (defvar-local lifestream--directory nil
   "If non-nil, show only documents in this directory.")
 
-(defun lifestream--select (as-of limit visits &optional directory)
+(defvar-local lifestream--around nil
+  "If non-nil, show only activity in this interval, a cons (START . END).")
+
+(defun lifestream--select (as-of limit visits &optional directory since)
   "Return at most LIMIT documents as of time AS-OF, latest first.
 If VISITS is nil, ignore visits.  If DIRECTORY is non-nil, return only
-documents in it; it must be absolute and end in a slash.
+documents in it; it must be absolute and end in a slash.  If SINCE is
+non-nil, ignore activity before that time.
 
 Each document is a list
 \(ID KEY KIND FILE TITLE TIME COUNT), where COUNT is the number of events
@@ -733,12 +785,12 @@ other than visits on the day of TIME."
    (format
     "WITH latest AS (
        SELECT document, MAX(time) AS time FROM events
-       WHERE time <= ? %s %s
+       WHERE time <= ? AND time >= ? %s %s
        GROUP BY document ORDER BY 2 DESC LIMIT ?)
      SELECT d.id, d.key, d.kind, d.file, d.title, l.time,
             (SELECT COUNT(*) FROM events e
              WHERE e.document = l.document AND e.action <> 'visit'
-               AND e.time <= l.time
+               AND e.time <= l.time AND e.time >= ?
                AND e.time >= CAST(strftime('%%s',
                      date(l.time, 'unixepoch', 'localtime'), 'utc') AS REAL))
      FROM latest l JOIN documents d ON d.id = l.document
@@ -748,7 +800,8 @@ other than visits on the day of TIME."
         "AND document IN (SELECT id FROM documents
                           WHERE substr(file, 1, length(?)) = ?)"
       ""))
-   `(,as-of ,@(and directory (list directory directory)) ,limit)))
+   `(,as-of ,(or since 0) ,@(and directory (list directory directory)) ,limit
+     ,(or since 0))))
 
 (defvar-local lifestream--future-days nil
   "Buffer-local value of `lifestream-future-days'.")
@@ -879,29 +932,36 @@ Signal a `user-error' if it means none."
                 file))))
 
 (defun lifestream--parse-filter (filter)
-  "Return (PREDICATE . UNTIL) for the string FILTER.
+  "Return (PREDICATE UNTIL SINCE) for the string FILTER.
 PREDICATE tells if a document matches.  UNTIL is the last time that the
 filter lets through, or nil: each document is to be shown at its latest
-activity before that, not left out because of a later one."
-  (let (predicates until)
+activity before that, not left out because of a later one.  SINCE is the
+first time, or nil."
+  (let (predicates until since)
     (pcase-dolist (`(,negated ,key ,value ,_) (lifestream--filter-terms filter))
       (let ((predicate (lifestream--term-predicate key value)))
         (when (and (not negated) (member key '("until" "on")))
           (let ((end (cdr (lifestream--parse-date (downcase value)))))
             (setq until (if until (min until end) end))))
+        (when (and (not negated) (member key '("since" "on")))
+          (let ((start (car (lifestream--parse-date (downcase value)))))
+            (setq since (if since (max since start) start))))
         (push (if negated (lambda (doc) (not (funcall predicate doc))) predicate)
               predicates)))
-    (cons (lambda (doc)
+    (list (lambda (doc)
             (cl-every (lambda (predicate) (funcall predicate doc)) predicates))
-          until)))
+          until since)))
 
 (defun lifestream--until ()
   "Return the time to show the stream as of, or nil for the present."
-  (let ((until (cdr (lifestream--parse-filter lifestream--filter)))
-        (as-of lifestream--as-of))
-    (when (and until (>= until (float-time)))
-      (setq until nil))
-    (if (and until as-of) (min until as-of) (or until as-of))))
+  (let ((times (delq nil (list (nth 1 (lifestream--parse-filter lifestream--filter))
+                               lifestream--as-of
+                               (cdr lifestream--around)))))
+    (and times
+         (let ((time (apply #'min times)))
+           ;; The end of today is still the present.
+           (and (or lifestream--as-of lifestream--around (< time (float-time)))
+                time)))))
 
 (defconst lifestream--live-limit 5000
   "Number of documents to ask providers for when there is a filter.")
@@ -914,10 +974,15 @@ activity before that, not left out because of a later one."
 If LIMIT is nil, return all."
   (let* ((time (or as-of (float-time)))
          (stored (lifestream--select time (or limit -1) lifestream--visits
-                                     lifestream--directory))
+                                     lifestream--directory
+                                     (car lifestream--around)))
          (live (lifestream--list-live #'lifestream-provider-past
                                       time (or limit lifestream--live-limit)
                                       lifestream--directory)))
+    (when lifestream--around
+      (setq live (cl-remove-if (lambda (doc)
+                                 (< (nth 5 doc) (car lifestream--around)))
+                               live)))
     (if live
         (sort (append live stored) (lambda (a b) (> (nth 5 a) (nth 5 b))))
       stored)))
@@ -1131,9 +1196,13 @@ If RESET is non-nil, move to the present instead."
           (if lifestream--directory
               (concat (abbreviate-file-name lifestream--directory) " · ")
             "")
-          (if lifestream--as-of
-              (format-time-string "as of %F" lifestream--as-of)
-            "now")
+          (cond (lifestream--around
+                 (concat (format-time-string "%a %d %b %H:%M–"
+                                             (car lifestream--around))
+                         (format-time-string "%H:%M" (cdr lifestream--around))))
+                (lifestream--as-of
+                 (format-time-string "as of %F" lifestream--as-of))
+                (t "now"))
           (if (string-blank-p lifestream--filter) ""
             (concat " · " (propertize (string-replace "%" "%%" lifestream--filter)
                                       'face 'lifestream-day)))
@@ -1141,6 +1210,8 @@ If RESET is non-nil, move to the present instead."
           (cond ((not lifestream-mode) " · not recording")
                 (lifestream-paused " · paused")
                 (t ""))))
+
+(autoload 'lifestream-summarize "lifestream-summary" nil t)
 
 (defvar-keymap lifestream-view-mode-map
   :parent special-mode-map
@@ -1157,6 +1228,11 @@ If RESET is non-nil, move to the present instead."
   "i"   #'lifestream-project
   "s"   #'lifestream-save-stream
   "b"   #'lifestream-stream
+  "a"   #'lifestream-around
+  "+"   #'lifestream-around-more
+  "-"   #'lifestream-around-less
+  "h"   #'lifestream-history
+  "S"   #'lifestream-summarize
   "v"   #'lifestream-toggle-visits
   "D"   #'lifestream-forget
   "P"   #'lifestream-toggle-pause)
@@ -1175,14 +1251,17 @@ If RESET is non-nil, move to the present instead."
               bookmark-make-record-function #'lifestream--make-bookmark)
   (hl-line-mode 1))
 
-(defun lifestream--show (buffer-name directory &optional filter)
+(defun lifestream--show (buffer-name directory &optional filter around)
   "Show the stream in BUFFER-NAME, limited to DIRECTORY if non-nil.
-FILTER is as in `lifestream-filter'."
+FILTER is as in `lifestream-filter', and AROUND as the variable
+`lifestream--around'."
   (pop-to-buffer-same-window (get-buffer-create buffer-name))
   (unless (derived-mode-p 'lifestream-view-mode)
     (lifestream-view-mode))
   (setq lifestream--directory directory
         lifestream--filter (or filter "")
+        lifestream--around around
+        lifestream--as-of nil
         lifestream--future-cache nil)
   (lifestream--refresh t))
 
@@ -1352,6 +1431,8 @@ It is an ordinary bookmark.  Dates like 7d stay relative."
   (interactive (list (read-string "Save stream as: "
                                   (car (lifestream--make-bookmark))))
                lifestream-view-mode)
+  (when lifestream--around
+    (user-error "Cannot save this; use a filter with on: instead"))
   (require 'bookmark)
   (when (string-blank-p name) (user-error "A stream needs a name"))
   (bookmark-maybe-load-default-file)
@@ -1377,6 +1458,147 @@ It is an ordinary bookmark.  Dates like 7d stay relative."
        (unless names (user-error "No saved streams"))
        (list (completing-read "Stream: " names nil t)))))
   (lifestream-jump-to-bookmark name))
+
+;;;; Around a time
+
+(defun lifestream--time-at-point ()
+  "Return the time of the line at point, or signal an error."
+  (or (get-text-property (point) 'lifestream-time)
+      (nth 5 (lifestream--document-at-point))))
+
+(defun lifestream-around (time)
+  "Show everything that was going on around TIME.
+Interactively, TIME is that of the document or event at point.  Change the
+interval with \\<lifestream-view-mode-map>\\[lifestream-around-more] and \\[lifestream-around-less]."
+  (interactive (list (lifestream--time-at-point))
+               lifestream-view-mode lifestream-history-mode)
+  (when (> time (float-time))
+    (user-error "This has not happened yet"))
+  (let ((document (get-text-property (point) 'lifestream-document))
+        (margin (* 60 lifestream-around-minutes)))
+    (lifestream--show "*lifestream: around*" nil ""
+                      (cons (- time margin) (+ time margin)))
+    (when document
+      (lifestream--goto-same document))))
+
+(defun lifestream--goto-same (document)
+  "Move to DOCUMENT if it is shown, at whatever time; else do not move."
+  (let ((start (point)))
+    (unless (and (car document) (lifestream--goto-document document))
+      (goto-char start))))
+
+(defun lifestream--scale-around (factor)
+  "Multiply the interval shown by `lifestream-around' by FACTOR."
+  (unless lifestream--around
+    (user-error "Only after `lifestream-around'"))
+  (pcase-let* ((`(,start . ,end) lifestream--around)
+               (middle (/ (+ start end) 2))
+               (margin (max 60 (* factor (/ (- end start) 2)))))
+    (setq lifestream--around (cons (- middle margin) (+ middle margin)))
+    (lifestream--refresh)))
+
+(defun lifestream-around-more ()
+  "Show a longer interval."
+  (interactive nil lifestream-view-mode)
+  (lifestream--scale-around 2))
+
+(defun lifestream-around-less ()
+  "Show a shorter interval."
+  (interactive nil lifestream-view-mode)
+  (lifestream--scale-around 0.5))
+
+;;;; History of a document
+
+(defvar-local lifestream--history-document nil
+  "The document whose history is shown.")
+
+(defconst lifestream--history-gap (* 30 60)
+  "Events of the same sort that are this close, in seconds, share a line.")
+
+(defvar-keymap lifestream-history-mode-map
+  :parent special-mode-map
+  "RET" #'lifestream-open
+  "o"   #'lifestream-open-other-window
+  "n"   #'next-line
+  "p"   #'previous-line
+  "a"   #'lifestream-around)
+
+(define-derived-mode lifestream-history-mode special-mode "Lifestream-History"
+  "Major mode for the history of a document.
+
+\\{lifestream-history-mode-map}"
+  :interactive nil
+  (setq truncate-lines t)
+  (setq-local revert-buffer-function #'lifestream--refresh-history)
+  (hl-line-mode 1))
+
+(defun lifestream--group-events (events)
+  "Group EVENTS, a list of (TIME ACTION), latest first.
+Return a list of (START END ACTION COUNT).  Do not group across days."
+  (let (groups)
+    (pcase-dolist (`(,time ,action) events)
+      (let ((last (car groups)))
+        (if (and last
+                 (equal action (nth 2 last))
+                 (<= (- (car last) time) lifestream--history-gap)
+                 (= (time-to-days time) (time-to-days (car last))))
+            (setf (car last) time
+                  (nth 3 last) (1+ (nth 3 last)))
+          (push (list time time action 1) groups))))
+    (nreverse groups)))
+
+(defun lifestream--refresh-history (&rest _)
+  "Redraw the history in the current buffer."
+  (lifestream--flush-quietly)
+  (pcase-let* ((inhibit-read-only t)
+               (line (line-number-at-pos))
+               (doc lifestream--history-document)
+               (`(,id ,_ ,_ ,file ,title . ,_) doc)
+               (events (sqlite-select
+                        (lifestream--db)
+                        "SELECT time, action FROM events WHERE document = ?
+                         ORDER BY time DESC"
+                        (list id)))
+               (day nil))
+    (erase-buffer)
+    (insert (propertize title 'face 'bold) "\n"
+            (propertize (format "%s · %d events on %d days"
+                                (abbreviate-file-name file)
+                                (length events)
+                                (length (delete-dups
+                                         (mapcar (lambda (event)
+                                                   (time-to-days (car event)))
+                                                 events))))
+                        'face 'lifestream-detail)
+            "\n")
+    (pcase-dolist (`(,start ,end ,action ,count) (lifestream--group-events events))
+      (let ((heading (lifestream--day-heading (list nil nil nil nil nil start))))
+        (unless (equal heading day)
+          (insert "\n" (propertize heading 'face 'lifestream-day) "\n")
+          (setq day heading)))
+      (let ((from (format-time-string "%H:%M" start))
+            (to (format-time-string "%H:%M" end))
+            (point (point)))
+        (insert "  " (string-pad (if (equal from to) from (concat from "–" to)) 13)
+                action (if (> count 1) (format " ×%d" count) "") "\n")
+        (put-text-property point (point) 'lifestream-time end)))
+    (add-text-properties (point-min) (point-max)
+                         (list 'lifestream-document doc))
+    (goto-char (point-min))
+    (forward-line (1- line))))
+
+(defun lifestream-history ()
+  "Show everything recorded about the document at point."
+  (interactive nil lifestream-view-mode)
+  (let ((doc (lifestream--document-at-point)))
+    (unless (car doc)
+      (user-error "Lifestream does not store this, so there is no history"))
+    (pop-to-buffer "*lifestream: history*")
+    (lifestream-history-mode)
+    (setq lifestream--history-document doc)
+    (lifestream--refresh-history)
+    (goto-char (point-min))
+    (forward-line 4)))
 
 ;;;; Opening documents
 
@@ -1406,12 +1628,12 @@ It is an ordinary bookmark.  Dates like 7d stay relative."
 
 (defun lifestream-open ()
   "Open the document at point."
-  (interactive nil lifestream-view-mode)
+  (interactive nil lifestream-view-mode lifestream-history-mode)
   (lifestream--open #'pop-to-buffer-same-window))
 
 (defun lifestream-open-other-window ()
   "Open the document at point in another window."
-  (interactive nil lifestream-view-mode)
+  (interactive nil lifestream-view-mode lifestream-history-mode)
   (lifestream--open #'switch-to-buffer-other-window))
 
 (declare-function org-read-date "org")
@@ -1423,6 +1645,7 @@ If that day is in the future, show the future up to that day."
                             (org-read-date nil t nil "Stream as of: ")))
                lifestream-view-mode)
   (let ((days (- (time-to-days time) (time-to-days nil))))
+    (setq lifestream--around nil)
     (if (> days 0)
         (progn
           (setq lifestream--as-of nil
@@ -1438,6 +1661,7 @@ If that day is in the future, show the future up to that day."
   "Return to the present."
   (interactive nil lifestream-view-mode)
   (setq lifestream--as-of nil
+        lifestream--around nil
         lifestream--limit lifestream-page-size)
   (lifestream--refresh t))
 

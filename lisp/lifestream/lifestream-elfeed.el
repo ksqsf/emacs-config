@@ -44,12 +44,8 @@
             :file (or (and feed (elfeed-feed-title feed)) "(unknown feed)")))))
 
 (defun lifestream-elfeed--visible ()
-  "Describe the visible entry.
-The list of entries may be selected, with the entry next to it."
-  (cl-some (lambda (window)
-             (with-current-buffer (window-buffer window)
-               (lifestream-elfeed--describe)))
-           (window-list nil 'no-minibuffer (selected-window))))
+  "Describe the visible entry."
+  (lifestream-visible #'lifestream-elfeed--describe))
 
 (defun lifestream-elfeed--open (id _feed)
   "Show the entry with ID."
@@ -65,7 +61,10 @@ The list of entries may be selected, with the entry next to it."
   :glyph "◉"
   :events '((elfeed-show-update-hook visit lifestream-elfeed--visible))
   :describe-buffer #'lifestream-elfeed--describe
-  :open #'lifestream-elfeed--open)
+  :open #'lifestream-elfeed--open
+  :link (lambda (id _feed)
+          (pcase (car (read-from-string id))
+            (`(,feed . ,entry) (format "elfeed:%s#%s" feed entry)))))
 
 (provide 'lifestream-elfeed)
 ;;; lifestream-elfeed.el ends here
