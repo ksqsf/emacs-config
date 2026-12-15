@@ -1056,31 +1056,51 @@ Bangumi has text with Windows line ends, which would show as ^M."
                              (alist-get 'large images))))
           (bangumi--fetch-cover url bangumi--detail-subject))))))
 
+(defun bangumi--cover-file (url)
+  "Return the file for the cover at URL, in `temporary-file-directory'.
+Covers are kept there, so they are fetched once, and the system clears
+them as it does other temporary files."
+  (let ((directory (expand-file-name (format "bangumi-covers-%d" (user-uid))
+                                     temporary-file-directory)))
+    (make-directory directory t)
+    (set-file-modes directory #o700)
+    (expand-file-name (concat (md5 url) (or (file-name-extension url t) ".jpg"))
+                      directory)))
+
 (defun bangumi--fetch-cover (url subject-id)
   "Fetch the cover at URL, and show it if SUBJECT-ID is still shown."
-  (let ((url-request-method "GET")
-        (url-request-extra-headers nil)
-        (url-request-data nil)
-        (url-user-agent (bangumi--bytes bangumi-user-agent))
-        (url-request-noninteractive t))
-    (url-retrieve
-     (bangumi--bytes url)
-     (lambda (status)
-       (let ((data (and (not (plist-get status :error))
-                        (eql (bound-and-true-p url-http-response-status) 200)
-                        (progn
-                          (set-buffer-multibyte nil)
-                          (goto-char (point-min))
-                          (and (re-search-forward "\r?\n\r?\n" nil t)
-                               (buffer-substring-no-properties
-                                (point) (point-max)))))))
-         (kill-buffer)
-         (when data
-           (bangumi--show-cover data url subject-id))))
-     nil t t)))
+  (let ((file (bangumi--cover-file url)))
+    (if (file-exists-p file)
+        (bangumi--show-cover file subject-id)
+      (let ((url-request-method "GET")
+            (url-request-extra-headers nil)
+            (url-request-data nil)
+            (url-user-agent (bangumi--bytes bangumi-user-agent))
+            (url-request-noninteractive t))
+        (url-retrieve
+         (bangumi--bytes url)
+         (lambda (status)
+           (let ((data (and (not (plist-get status :error))
+                            (eql (bound-and-true-p url-http-response-status) 200)
+                            (progn
+                              (set-buffer-multibyte nil)
+                              (goto-char (point-min))
+                              (and (re-search-forward "\r?\n\r?\n" nil t)
+                                   (buffer-substring-no-properties
+                                    (point) (point-max)))))))
+             (kill-buffer)
+             (when data
+               ;; Write it under another name first, so that a file of
+               ;; this name is always whole.
+               (let ((temp (make-temp-file file nil ".part"))
+                     (coding-system-for-write 'no-conversion))
+                 (write-region data nil temp nil 'silent)
+                 (rename-file temp file t))
+               (bangumi--show-cover file subject-id))))
+         nil t t)))))
 
-(defun bangumi--show-cover (data url subject-id)
-  "Show the cover DATA from URL in the details, if they show SUBJECT-ID."
+(defun bangumi--show-cover (file subject-id)
+  "Show the cover in FILE in the details, if they show SUBJECT-ID."
   (when-let* ((buffer (get-buffer "*Bangumi Detail*"))
               (window (get-buffer-window buffer)))
     (with-current-buffer buffer
@@ -1092,26 +1112,17 @@ Bangumi has text with Windows line ends, which would show as ^M."
            ((display-images-p (window-frame window))
             (put-text-property
              start (1+ start) 'display
-             (create-image data nil t
+             (create-image file nil nil
                            :max-width (* 7 (car bangumi-cover-size))
                            :max-height (* 16 (cdr bangumi-cover-size)))))
            ((and (bound-and-true-p kitty-graphics-mode)
                  (fboundp 'kitty-gfx-display-image))
-            ;; It shows files only, so write a temporary one, which it
-            ;; deletes with the image.
-            (let ((file (make-temp-file "bangumi-cover-" nil
-                                        (or (file-name-extension url t) ".jpg"))))
-              (let ((coding-system-for-write 'no-conversion))
-                (write-region data nil file nil 'silent))
-              (let ((overlay (ignore-errors
-                               (kitty-gfx-display-image
-                                file start (1+ start)
-                                (min (car bangumi-cover-size)
-                                     (- (window-body-width window) 2))
-                                (cdr bangumi-cover-size)))))
-                (if (overlayp overlay)
-                    (overlay-put overlay 'kitty-gfx-delete-file file)
-                  (delete-file file)))))))))))
+            (ignore-errors
+              (kitty-gfx-display-image
+               file start (1+ start)
+               (min (car bangumi-cover-size)
+                    (- (window-body-width window) 2))
+               (cdr bangumi-cover-size))))))))))
 
 ;;;; Episodes
 
