@@ -631,7 +631,55 @@ If there are no streams any more, stop the timer."
   "v"   #'lifestream-toggle-visits
   "z"   #'lifestream-snooze
   "D"   #'lifestream-forget
-  "P"   #'lifestream-toggle-pause)
+  "P"   #'lifestream-toggle-pause
+  "?"   #'lifestream-menu)
+
+;;;; Menu
+
+(require 'transient)
+
+(defun lifestream--menu-state (label on)
+  "Return LABEL followed by whether it is ON, for the menu."
+  (concat label " "
+          (propertize (if on "[on]" "[off]")
+                      'face (if on 'transient-value 'transient-inactive-value))))
+
+(transient-define-prefix lifestream-menu ()
+  "Show the commands of the stream."
+  [["Document"
+    ("RET" "Open" lifestream-open)
+    ("o" "Open in other window" lifestream-open-other-window)
+    ("h" "History" lifestream-history)
+    ("z" "Snooze" lifestream-snooze)
+    ("D" "Forget" lifestream-forget)]
+   ["Time"
+    ("." "Now" lifestream-goto-now)
+    ("j" "Go to date" lifestream-goto-date)
+    ("m" "More, older" lifestream-more :transient t)
+    ("f" lifestream-toggle-future :transient t
+     :description (lambda () (lifestream--menu-state
+                              "Future" lifestream--future-days)))]
+   ["Around a time"
+    ("a" "Around point" lifestream-around)
+    ("+" "Longer" lifestream-around-more :transient t)
+    ("-" "Shorter" lifestream-around-less :transient t)]]
+  [["Filter"
+    ("/" "Filter" lifestream-filter)
+    ("w" "Remove last term" lifestream-widen :transient t)
+    ("i" "Current project" lifestream-project)
+    ("v" lifestream-toggle-visits :transient t
+     :description (lambda () (lifestream--menu-state
+                              "Visits" lifestream--visits)))]
+   ["Streams"
+    ("b" "Show saved" lifestream-stream)
+    ("s" "Save current" lifestream-save-stream)]
+   ["Look back"
+    ("S" "Summarize" lifestream-summarize)
+    ("G" "Search" lifestream-search)]
+   ["Recording"
+    ("P" lifestream-toggle-pause :transient t
+     :description (lambda () (lifestream--menu-state
+                              "Paused" lifestream-paused)))]])
 
 (define-derived-mode lifestream-view-mode special-mode "Lifestream"
   "Major mode for looking at your stream.

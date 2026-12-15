@@ -1793,5 +1793,14 @@
         (goto-char (point-min)) (while (not (get-text-property (point) 'lifestream-document)) (forward-line))
         (lifestream-forget) (should (= 1 (length (lifestream-tests--docs))))))))
 
+(ert-deftest lifestream-menu-matches-keys ()
+  "The menu offers each command under the key that it has in the stream."
+  (should (eq (keymap-lookup lifestream-view-mode-map "?") #'lifestream-menu))
+  (dolist (key '("RET" "o" "h" "z" "D" "." "j" "m" "f" "a" "+" "-"
+                 "/" "w" "i" "v" "b" "s" "S" "G" "P"))
+    (let ((suffix (transient-get-suffix 'lifestream-menu key)))
+      (should (eq (plist-get (cdr suffix) :command)
+                  (keymap-lookup lifestream-view-mode-map key))))))
+
 (provide 'lifestream-tests)
 ;;; lifestream-tests.el ends here
