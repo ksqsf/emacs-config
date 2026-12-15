@@ -234,4 +234,8 @@
   (setq lifestream-providers t
         lifestream-terminal-function #'lifestream-terminal-ghostel))
 
+;; Bangumi (bgm.tv): your collection of anime, books, etc.
+(use-package bangumi
+  :commands (bangumi bangumi-season bangumi-airing bangumi-add))
+
 (provide 'prelude-apps)
