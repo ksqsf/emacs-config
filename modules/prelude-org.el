@@ -328,16 +328,19 @@ For `org-agenda-skip-function'."
   "Regexp for files whose tasks are things to read.
 They are in the view `C-c a r' instead of among the next actions.")
 
+(defun +org-agenda--reading-p ()
+  "Return non-nil if the entry at point is something to read."
+  (string-match-p +org-agenda-reading-files
+                  (or (buffer-file-name (buffer-base-buffer)) "")))
+
 (defun +org-agenda--group ()
   "Return the group of the next action at point.
-It is one of `waiting', `reading', `focus' (priority A or in progress),
-`project', or `single'."
+It is one of `waiting', `focus' (in progress, or priority A),
+`reading', `project', or `single'.  What is being read is in focus."
   (cond ((equal (org-get-todo-state) "WAIT") 'waiting)
-        ((string-match-p +org-agenda-reading-files
-                         (or (buffer-file-name (buffer-base-buffer)) ""))
-         'reading)
-        ((or (eq (org-element-property :priority (org-element-at-point)) ?A)
-             (equal (org-get-todo-state) "DOING"))
+        ((equal (org-get-todo-state) "DOING") 'focus)
+        ((+org-agenda--reading-p) 'reading)
+        ((eq (org-element-property :priority (org-element-at-point)) ?A)
          'focus)
         ((member "project" (org-get-tags)) 'project)
         (t 'single)))
@@ -390,8 +393,7 @@ HEADER is the header of the group.  The FIRST group starts the section."
                  (org-agenda-sorting-strategy
                   '(todo-state-up priority-down category-keep))
                  (org-agenda-skip-function
-                  '(+org-agenda--skip-unless
-                    (lambda () (eq (+org-agenda--group) 'reading))))))))))
+                  '(+org-agenda--skip-unless #'+org-agenda--reading-p))))))))
 
 (defun +org-agenda--apply-faces (start end)
   "Apply the faces that `+org-agenda-prefix' chose between START and END.
