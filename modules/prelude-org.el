@@ -64,8 +64,7 @@
 ;; Prettify files.  Unlike `org-modern', this replaces characters one by
 ;; one, keeps `org-indent', and works in a terminal.
 (setq org-ellipsis " ⋯"
-      org-fontify-done-headline t
-      org-todo-keyword-faces '(("DOING" . (:inherit (bold font-lock-function-name-face)))))
+      org-fontify-done-headline t)
 
 (defvar +org-pretty-bullets ["◉" "○" "◈" "◇" "▸"]
   "Bullets for the levels of headings.")
@@ -183,8 +182,15 @@ which are visible if the terminal has another background."
   "Face for other priorities in the agenda."
   :group 'org-agenda)
 
+(defface +org-agenda-wait-keyword
+  '((((background dark)) :background "#8a6d00" :foreground "#ffffff")
+    (t :background "#f2d24b" :foreground "#4a3a00"))
+  "Face for the WAIT keyword in the agenda."
+  :group 'org-agenda)
+
 (defvar +org-agenda-keyword-faces
-  '(("DOING" . +org-agenda-doing-keyword))
+  '(("DOING" . +org-agenda-doing-keyword)
+    ("WAIT" . +org-agenda-wait-keyword))
   "Alist from TODO keywords to faces of their badges.
 Others use `+org-agenda-keyword', or `+org-agenda-done-keyword' if done.")
 
@@ -318,19 +324,41 @@ For `org-agenda-skip-function'."
   (unless (save-excursion (funcall keep))
     (or (outline-next-heading) (point-max))))
 
-(defun +org-agenda--focus-p ()
-  "Return non-nil if the entry at point has priority A or is in progress."
-  (or (eq (org-element-property :priority (org-element-at-point)) ?A)
-      (equal (org-get-todo-state) "DOING")))
+(defvar +org-agenda-reading-files "--\\(?:papers\\|read\\)\\(?:__\\|\\.org\\)"
+  "Regexp for files whose tasks are things to read.
+They are in the view `C-c a r' instead of among the next actions.")
 
-(defun +org-agenda--project-p ()
-  "Return non-nil if the entry at point belongs to a project."
-  (member "project" (org-get-tags)))
+(defun +org-agenda--group ()
+  "Return the group of the next action at point.
+It is one of `waiting', `reading', `focus' (priority A or in progress),
+`project', or `single'."
+  (cond ((equal (org-get-todo-state) "WAIT") 'waiting)
+        ((string-match-p +org-agenda-reading-files
+                         (or (buffer-file-name (buffer-base-buffer)) ""))
+         'reading)
+        ((or (eq (org-element-property :priority (org-element-at-point)) ?A)
+             (equal (org-get-todo-state) "DOING"))
+         'focus)
+        ((member "project" (org-get-tags)) 'project)
+        (t 'single)))
 
 (defun +org-agenda--subheader (text)
   "Return TEXT as the header of a group within a block of the agenda."
   (propertize (concat "\n  " (upcase text)) '+org-agenda-subheader t))
 
+(defun +org-agenda--next-actions (group header &optional first)
+  "Return a block of the agenda for the next actions in GROUP.
+HEADER is the header of the group.  The FIRST group starts the section."
+  `(todo ""
+         ((org-agenda-overriding-header
+           ,(concat (and first "\nNext Actions") (+org-agenda--subheader header)))
+          (org-agenda-block-separator ,(and first ?─))
+          ;; Scheduled tasks and near deadlines are in the schedule.
+          (org-agenda-todo-ignore-scheduled 'all)
+          (org-agenda-todo-ignore-deadlines 'near)
+          (org-agenda-skip-function
+           '(+org-agenda--skip-unless
+             (lambda () (eq (+org-agenda--group) ',group)))))))
 
 (setq org-agenda-custom-commands
       `(("n" "Today and next actions"
@@ -339,44 +367,31 @@ For `org-agenda-skip-function'."
                    (org-agenda-span 'day)
                    (org-agenda-start-day nil)
                    (org-agenda-show-all-dates t)
-                   ;; Those are in the next block.
+                   ;; Those are in the next block.  Habits are not, so
+                   ;; show them for as long as they are late.
                    (org-scheduled-past-days 0)
-                   (org-deadline-past-days 0)))
+                   (org-deadline-past-days 0)
+                   (org-habit-scheduled-past-days 10000)))
           (todo ""
                 ((org-agenda-overriding-header "\nOverdue & Missed\n")
                  (org-agenda-block-separator ?─)
                  (org-agenda-skip-function
                   '(+org-agenda--skip-unless
                     (lambda () (and (not (org-is-habit-p)) (+org-agenda--overdue)))))))
-          (todo ""
-                ((org-agenda-overriding-header
-                  ,(concat "\nNext Actions" (+org-agenda--subheader "Focus (#A, DOING)")))
-                 (org-agenda-block-separator ?─)
-                 ;; Scheduled tasks and near deadlines are above.
-                 (org-agenda-todo-ignore-scheduled 'all)
-                 (org-agenda-todo-ignore-deadlines 'near)
-                 (org-agenda-skip-function
-                  '(+org-agenda--skip-unless #'+org-agenda--focus-p))))
-          (todo ""
-                ((org-agenda-overriding-header
-                  ,(+org-agenda--subheader "Projects"))
-                 (org-agenda-block-separator nil)
-                 (org-agenda-todo-ignore-scheduled 'all)
-                 (org-agenda-todo-ignore-deadlines 'near)
+          ,(+org-agenda--next-actions 'focus "Focus (#A, DOING)" t)
+          ,(+org-agenda--next-actions 'waiting "Waiting")
+          ,(+org-agenda--next-actions 'project "Projects")
+          ,(+org-agenda--next-actions 'single "Single actions")))
+        ;; Things to read are not next actions, so they have a view of
+        ;; their own.
+        ("r" "To read"
+         ((todo ""
+                ((org-agenda-overriding-header "To Read\n")
+                 (org-agenda-sorting-strategy
+                  '(todo-state-up priority-down category-keep))
                  (org-agenda-skip-function
                   '(+org-agenda--skip-unless
-                    (lambda () (and (not (+org-agenda--focus-p))
-                                    (+org-agenda--project-p)))))))
-          (todo ""
-                ((org-agenda-overriding-header
-                  ,(+org-agenda--subheader "Single actions"))
-                 (org-agenda-block-separator nil)
-                 (org-agenda-todo-ignore-scheduled 'all)
-                 (org-agenda-todo-ignore-deadlines 'near)
-                 (org-agenda-skip-function
-                  '(+org-agenda--skip-unless
-                    (lambda () (not (or (+org-agenda--focus-p)
-                                        (+org-agenda--project-p))))))))))))
+                    (lambda () (eq (+org-agenda--group) 'reading))))))))))
 
 (defun +org-agenda--apply-faces (start end)
   "Apply the faces that `+org-agenda-prefix' chose between START and END.
@@ -627,8 +642,45 @@ a habit, also insert its consistency graph under the title."
       (insert line)
       (org-table-next-row))))
 
+;; WAIT is for what someone else has to do first; Org asks for a note
+;; saying what.  CANCELLED is done, but struck through.
 (setq org-todo-keywords
-      '((sequence "TODO" "DOING" "|" "DONE")))
+      '((sequence "TODO(t)" "DOING(d)" "WAIT(w@)" "|" "DONE(D)" "CANCELLED(c@)"))
+      org-todo-keyword-faces
+      '(("DOING" . (:inherit (bold font-lock-function-name-face)))
+        ("WAIT" . (:inherit (bold warning)))))
+
+;; Record when tasks are done, and the notes and repeats of habits, in a
+;; drawer.  `org-habit' reads the consistency graph from it.
+(setq org-log-done 'time
+      org-log-into-drawer t
+      org-log-repeat 'time)
+
+;; Denote file names are long, so name files in `org-directory' by their
+;; title instead.
+(defun +org-denote-file (title)
+  "Return the Denote file in `org-directory' with TITLE, like \"read\"."
+  (car (directory-files
+        org-directory t
+        (concat "\\`[0-9]\\{8\\}T[0-9]\\{6\\}--" (regexp-quote title)
+                "\\(?:__.*\\)?\\.org\\'"))))
+
+(defun +org-read-file ()
+  "Return the reading list."
+  (+org-denote-file "read"))
+
+;; Refile into any agenda file, the reading list, or a project, by
+;; completing a path like "Todo.org/Inbox".
+(setq org-refile-targets
+      '((org-agenda-files :maxlevel . 2)
+        (+org-read-file :maxlevel . 1))
+      org-refile-use-outline-path 'file
+      org-outline-path-complete-in-steps nil
+      org-refile-allow-creating-parent-nodes 'confirm
+      org-refile-use-cache nil)
+
+;; Archive finished items under the same headings in FILE_archive.
+(setq org-archive-subtree-add-inherited-tags t)
 (font-lock-add-keywords 'org-mode
                         '(("^\\*+ \\(CANCELLED +.*\\)$"
                            1 '(:strike-through t) prepend)))
@@ -640,11 +692,15 @@ a habit, also insert its consistency graph under the title."
 
 ;; Capture templates
 (setq org-capture-templates
-      '(("t" "Task"
-         entry
+      '(("t" "Task" entry
          (file+headline "~/org/Todo.org" "Inbox")
-         "* TODO %?
-%a")
+         "* TODO %?")
+        ("l" "Task about what is at point" entry
+         (file+headline "~/org/Todo.org" "Inbox")
+         "* TODO %?\n%a")
+        ("r" "Read later" entry
+         (file+headline +org-read-file "Inbox")
+         "* TODO %?")
         ("a" "ABC episode" entry
          (file+olp+datetree "~/org/abc.org")
          "* %<%H:%M> %^{Episode}
