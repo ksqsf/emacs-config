@@ -14,6 +14,17 @@
 ;; auth-source, as in ~/.authinfo:
 ;;
 ;;     machine api.bgm.tv login apikey password TOKEN
+;;
+;; Discussions of subjects and groups, comments on subjects and episodes,
+;; and reviews can be read with `bangumi-topics', `bangumi-groups',
+;; `bangumi-comments', `bangumi-episode-comments' and `bangumi-reviews'.
+;; They come from the newer API of next.bgm.tv, which is the private API
+;; of that site and may change.
+;;
+;; TODO: A Gnus backend (nnbangumi) for discussions, with groups, topics
+;; as threads and replies as followups, so that they are read like news.
+;; Posting is left out for now: the API requires a Cloudflare Turnstile
+;; token for every post, which only a browser can get.
 
 ;;; Code:
 
@@ -31,6 +42,11 @@
 
 (defcustom bangumi-api-server "https://api.bgm.tv"
   "The server of the API."
+  :type 'string)
+
+(defcustom bangumi-next-server "https://next.bgm.tv"
+  "The server of the newer API, for discussions and comments.
+It takes the same token as `bangumi-api-server'."
   :type 'string)
 
 (defcustom bangumi-web-server "https://bgm.tv"
@@ -169,15 +185,16 @@ multibyte; strings read from a file with non-ASCII text are, even when
 they are ASCII."
   (if (multibyte-string-p string) (encode-coding-string string 'utf-8) string))
 
-(cl-defun bangumi-request (method path &key params body then)
+(cl-defun bangumi-request (method path &key params body then server)
   "Call the API with METHOD, a symbol like `get', on PATH.
 PARAMS is an alist of query parameters; those that are nil are left
 out.  BODY is sent as JSON; it is given to `json-serialize', so arrays
 must be vectors.  Return the response as an alist, or nil if it is
 empty.  If THEN is non-nil, call it with the response instead,
-asynchronously.  This uses the built-in `url' library."
+asynchronously.  SERVER is `bangumi-api-server' by default.  This
+uses the built-in `url' library."
   (let* ((query (seq-filter #'cdr params))
-         (url (concat bangumi-api-server path
+         (url (concat (or server bangumi-api-server) path
                       (and query
                            (concat "?" (url-build-query-string
                                         (mapcar (lambda (param)
@@ -246,18 +263,21 @@ asynchronously.  This uses the built-in `url' library."
                                                    bangumi-subject-types
                                                    subject-type)]))))))))
 
-(defun bangumi--fetch-pages (path params then)
+(cl-defun bangumi--fetch-pages (path params then &key server max (limit 50))
   "Call THEN with all items of the paged list at PATH with PARAMS.
-The items are fetched 50 at a time, asynchronously."
-  (let ((limit 50) (found nil))
+The items are fetched LIMIT at a time, asynchronously, from SERVER as
+in `bangumi-request'.  If MAX is non-nil, stop after that many."
+  (let ((found nil))
     (cl-labels
         ((fetch (offset)
            (bangumi-request
             'get path
+            :server server
             :params `(,@params (limit . ,limit) (offset . ,offset))
             :then (lambda (response)
                     (setq found (append found (alist-get 'data response)))
-                    (if (< (+ offset limit) (or (alist-get 'total response) 0))
+                    (if (and (< (+ offset limit) (or (alist-get 'total response) 0))
+                             (or (null max) (< (+ offset limit) max)))
                         (fetch (+ offset limit))
                       (funcall then found))))))
       (fetch 0))))
@@ -335,7 +355,7 @@ TYPE is a symbol of `bangumi-episode-collection-types'."
 
 (defun bangumi--title (subject)
   "Return the title of SUBJECT, in Chinese if it has one."
-  (let ((cn (alist-get 'name_cn subject)))
+  (let ((cn (or (alist-get 'name_cn subject) (alist-get 'nameCN subject))))
     (if (and cn (not (string-empty-p cn))) cn (alist-get 'name subject))))
 
 (defun bangumi--episodic-p (collection)
@@ -426,6 +446,9 @@ A subject that is not collected has no `type'."
   :parent tabulated-list-mode-map
   "RET" #'bangumi-browse
   "E"   #'bangumi-episodes
+  "D"   #'bangumi-topics
+  "C"   #'bangumi-comments
+  "R"   #'bangumi-reviews
   "v"   #'bangumi-toggle-detail
   "s"   #'bangumi-set-status
   "r"   #'bangumi-rate
@@ -1094,6 +1117,8 @@ Bangumi has text with Windows line ends, which would show as ^M."
 
 (defvar-local bangumi--subject-id nil
   "The subject whose episodes are listed.")
+(defvar-local bangumi--subject-title nil
+  "The title of the subject whose episodes are listed.")
 (defvar-local bangumi--episodes nil
   "Hash table from the IDs of the episodes listed to their data.")
 
@@ -1121,7 +1146,8 @@ Bangumi has text with Windows line ends, which would show as ^M."
   "W"   #'bangumi-episode-watched-up-to
   "d"   #'bangumi-episode-drop
   "u"   #'bangumi-episode-unmark
-  "b"   #'bangumi-episode-browse)
+  "b"   #'bangumi-episode-browse
+  "C"   #'bangumi-episode-comments)
 
 (define-derived-mode bangumi-episodes-mode tabulated-list-mode "Bangumi-Episodes"
   "Major mode for the episodes of a subject on Bangumi.
@@ -1157,7 +1183,8 @@ Bangumi has text with Windows line ends, which would show as ^M."
   (with-current-buffer (get-buffer-create
                         (format "*Bangumi: %s*" (or title subject-id)))
     (bangumi-episodes-mode)
-    (setq bangumi--subject-id subject-id)
+    (setq bangumi--subject-id subject-id
+          bangumi--subject-title title)
     (revert-buffer)
     (pop-to-buffer (current-buffer))))
 
@@ -1210,6 +1237,544 @@ Bangumi has text with Windows line ends, which would show as ^M."
   (interactive nil bangumi-episodes-mode)
   (browse-url (format "%s/ep/%d" bangumi-web-server (tabulated-list-get-id))))
 
+;;;; Discussions and comments
+
+(defface bangumi-author '((t :inherit font-lock-keyword-face))
+  "Face for the authors of posts and comments.")
+
+(defface bangumi-quote '((t :inherit shadow))
+  "Face for quotes in posts.")
+
+(defface bangumi-mask '((t :inherit default :inverse-video t))
+  "Face for spoilers, which Bangumi hides until they are hovered.")
+
+(defun bangumi--next (path &optional params)
+  "Return the response to getting PATH with PARAMS from the newer API."
+  (bangumi-request 'get path :server bangumi-next-server :params params))
+
+(defun bangumi--time (seconds)
+  "Return the time SECONDS, since the epoch, as text."
+  (if (numberp seconds) (format-time-string "%Y-%m-%d %H:%M" seconds) ""))
+
+(defun bangumi--user-name (user)
+  "Return the name of USER, as shown on Bangumi."
+  (let ((nickname (alist-get 'nickname user)))
+    (if (and nickname (not (string-empty-p nickname)))
+        nickname
+      (alist-get 'username user))))
+
+(defun bangumi--link (text url)
+  "Return TEXT as a button that opens URL."
+  (propertize text
+              'face 'link
+              'mouse-face 'highlight
+              'help-echo url
+              'bangumi-url url
+              'keymap (define-keymap
+                        "RET" #'bangumi-follow-link
+                        "<mouse-2>" #'bangumi-follow-link
+                        "<follow-link>" 'mouse-face)))
+
+(defun bangumi-follow-link (&optional event)
+  "Open the link at point, or at EVENT."
+  (interactive (list last-nonmenu-event))
+  (let ((pos (if (mouse-event-p event) (posn-point (event-start event)) (point))))
+    (browse-url (get-text-property pos 'bangumi-url))))
+
+(defun bangumi--bbcode (text)
+  "Return TEXT, in Bangumi's BBCode, with faces and links instead of tags."
+  (with-temp-buffer
+    (insert (bangumi--clean text))
+    (cl-flet ((tag (regexp function)
+                (goto-char (point-min))
+                (while (re-search-forward regexp nil t)
+                  (let ((start (match-beginning 0))
+                        (new (funcall function)))
+                    (replace-match "" t t)
+                    (goto-char start)
+                    (insert new)))))
+      ;; Inner tags first, so that their text is kept in outer ones.
+      (tag "\\[url=\\([^]]+\\)\\]\\(\\(?:.\\|\n\\)*?\\)\\[/url\\]"
+           (lambda () (bangumi--link (match-string 2) (match-string 1))))
+      (tag "\\[url\\]\\(.*?\\)\\[/url\\]"
+           (lambda () (bangumi--link (match-string 1) (match-string 1))))
+      (tag "\\[img\\(?:=[^]]*\\)?\\]\\(.*?\\)\\[/img\\]"
+           (lambda () (bangumi--link "[image]" (match-string 1))))
+      (dolist (style '(("b" . bold) ("i" . italic) ("u" . underline)
+                       ("s" . (:strike-through t)) ("mask" . bangumi-mask)
+                       ("code" . fixed-pitch)))
+        (tag (format "\\[%s\\]\\(\\(?:.\\|\n\\)*?\\)\\[/%s\\]" (car style) (car style))
+             (lambda ()
+               (let ((inner (match-string 1)))
+                 (add-face-text-property 0 (length inner) (cdr style) t inner)
+                 inner))))
+      (tag "\\[quote\\]\\(\\(?:.\\|\n\\)*?\\)\\[/quote\\]"
+           (lambda ()
+             (let ((inner (string-trim (match-string 1))))
+               (concat (propertize (replace-regexp-in-string "^" "│ " inner)
+                                   'face 'bangumi-quote)
+                       "\n"))))
+      ;; Tags that only change the look, like size and color.
+      (tag "\\[/?\\(?:size\\|color\\|align\\|left\\|right\\|center\\|font\\)\\(?:=[^]]*\\)?\\]"
+           (lambda () "")))
+    (string-trim (buffer-string))))
+
+;;;;; Topics
+
+(defvar-local bangumi--topics-source nil
+  "Whose topics are listed: (subject ID TITLE) or (group NAME TITLE).")
+
+(defvar-keymap bangumi-topics-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'bangumi-topics-open
+  "b"   #'bangumi-topics-browse)
+
+(define-derived-mode bangumi-topics-mode tabulated-list-mode "Bangumi-Topics"
+  "Major mode for the topics of a subject or group on Bangumi.
+
+\\{bangumi-topics-mode-map}"
+  :interactive nil
+  (setq tabulated-list-format
+        `[("Title" 56 t)
+          ("Author" 16 t)
+          ("Replies" 7 ,(lambda (a b) (< (string-to-number (aref (cadr a) 2))
+                                         (string-to-number (aref (cadr b) 2))))
+           :right-align t)
+          ("Updated" 16 t)]
+        tabulated-list-padding 2
+        tabulated-list-sort-key '("Updated" . t))
+  (setq-local revert-buffer-function #'bangumi--revert-topics)
+  (tabulated-list-init-header))
+
+(defun bangumi--revert-topics (&rest _)
+  "Fetch the topics again and list them."
+  (let ((buffer (current-buffer)))
+    (pcase-let ((`(,kind ,id ,_) bangumi--topics-source))
+      (message "Fetching topics…")
+      (bangumi--fetch-pages
+       (if (eq kind 'subject)
+           (format "/p1/subjects/%d/topics" id)
+         (format "/p1/groups/%s/topics" (url-hexify-string id)))
+       nil
+       (lambda (topics)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (setq tabulated-list-entries
+                   (mapcar (lambda (topic)
+                             (list (alist-get 'id topic)
+                                   (vector (bangumi--clean (alist-get 'title topic))
+                                           (bangumi--user-name (alist-get 'creator topic))
+                                           (number-to-string
+                                            (or (alist-get 'replyCount topic) 0))
+                                           (bangumi--time (alist-get 'updatedAt topic)))))
+                           topics))
+             (tabulated-list-print t)
+             (message "Fetching topics…done (%d)" (length topics)))))
+       :server bangumi-next-server
+       :max 200))))
+
+(defun bangumi--show-topics (source)
+  "List the topics of SOURCE, as in `bangumi--topics-source'."
+  (with-current-buffer (get-buffer-create
+                        (format "*Bangumi Topics: %s*" (nth 2 source)))
+    (bangumi-topics-mode)
+    (setq bangumi--topics-source source)
+    (revert-buffer)
+    (pop-to-buffer (current-buffer))))
+
+(defun bangumi-topics (subject-id title)
+  "List the discussion of SUBJECT-ID, called TITLE."
+  (interactive
+   (let ((collection (bangumi--collection-at-point)))
+     (list (alist-get 'subject_id collection)
+           (bangumi--title (alist-get 'subject collection))))
+   bangumi-mode)
+  (bangumi--show-topics (list 'subject subject-id title)))
+
+(defun bangumi-topics-open ()
+  "Read the topic at point."
+  (interactive nil bangumi-topics-mode)
+  (if-let* ((id (tabulated-list-get-id)))
+      (bangumi-topic (car bangumi--topics-source) id)
+    (user-error "No topic here")))
+
+(defun bangumi-topics-browse ()
+  "Open the topic at point, or the board if there is none, on the web."
+  (interactive nil bangumi-topics-mode)
+  (pcase-let ((`(,kind ,id ,_) bangumi--topics-source)
+              (topic (tabulated-list-get-id)))
+    (browse-url (cond (topic (format "%s/%s/topic/%d" bangumi-web-server kind topic))
+                      ((eq kind 'subject)
+                       (format "%s/subject/%d/board" bangumi-web-server id))
+                      (t (format "%s/group/%s/forum" bangumi-web-server id))))))
+
+;;;;; Threads: topics, episode comments and reviews
+
+(defvar-local bangumi--thread nil
+  "What the thread buffer shows, a plist.
+`:fetch' is a function that returns a plist with `:title',
+`:subtitle', `:body' (text before the posts, or nil) and `:posts'.
+`:url' is the page of the thread on the web.")
+
+(defvar-keymap bangumi-thread-mode-map
+  :parent special-mode-map
+  "n"   #'bangumi-thread-next-post
+  "p"   #'bangumi-thread-previous-post
+  "b"   #'bangumi-thread-browse
+  "TAB" #'forward-button)
+
+(define-derived-mode bangumi-thread-mode special-mode "Bangumi-Thread"
+  "Major mode for reading a thread on Bangumi: a topic, the comments on
+an episode, or a review with its comments.
+
+\\{bangumi-thread-mode-map}"
+  :interactive nil
+  (setq-local truncate-lines nil
+              word-wrap t)
+  (setq-local revert-buffer-function #'bangumi--revert-thread))
+
+(defun bangumi--insert-post (post number depth)
+  "Insert POST, called NUMBER like \"#3\" or \"#3-1\", at DEPTH.
+Its replies follow, one level deeper."
+  (let* ((indent (make-string (* 4 depth) ?\s))
+         (body-indent (concat indent "  "))
+         (content (alist-get 'content post)))
+    (insert (propertize indent 'bangumi-post (alist-get 'id post))
+            (propertize number 'face 'shadow 'bangumi-post (alist-get 'id post))
+            "  "
+            (propertize (bangumi--user-name (or (alist-get 'creator post)
+                                                (alist-get 'user post)))
+                        'face 'bangumi-author)
+            "  "
+            (propertize (bangumi--time (alist-get 'createdAt post)) 'face 'shadow)
+            "\n")
+    (let ((start (point)))
+      (insert (if (and (equal content "") (not (eql (alist-get 'state post) 0)))
+                  (propertize "(deleted)" 'face 'shadow)
+                (bangumi--bbcode (or content "")))
+              "\n\n")
+      (add-text-properties start (point)
+                           `(line-prefix ,body-indent wrap-prefix ,body-indent)))
+    (let ((index 0))
+      (dolist (reply (alist-get 'replies post))
+        (setq index (1+ index))
+        (bangumi--insert-post reply (format "%s-%d" number index) (1+ depth))))))
+
+(defun bangumi--revert-thread (&rest _)
+  "Fetch the thread again and show it."
+  (let ((thread (funcall (plist-get bangumi--thread :fetch)))
+        (inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize (bangumi--clean (plist-get thread :title))
+                        'face 'bangumi-detail-title)
+            "\n")
+    (when-let* ((subtitle (plist-get thread :subtitle)))
+      (insert (propertize (bangumi--clean subtitle) 'face 'shadow) "\n"))
+    (insert "\n")
+    (when-let* ((body (plist-get thread :body)))
+      (insert (bangumi--bbcode body) "\n\n"
+              (propertize (make-string 40 ?─) 'face 'shadow) "\n\n"))
+    (let ((index 0))
+      (dolist (post (plist-get thread :posts))
+        (setq index (1+ index))
+        (bangumi--insert-post post (format "#%d" index) 0)))
+    (unless (plist-get thread :posts)
+      (insert (propertize "No comments." 'face 'shadow) "\n"))
+    (goto-char (point-min))))
+
+(defun bangumi--show-thread (fetch url)
+  "Show the thread that FETCH returns, at URL on the web.
+See `bangumi--thread'."
+  (with-current-buffer (generate-new-buffer "*Bangumi Thread*")
+    (bangumi-thread-mode)
+    (setq bangumi--thread (list :fetch fetch :url url))
+    (revert-buffer)
+    (rename-buffer (format "*Bangumi: %s*"
+                           (buffer-substring-no-properties
+                            (point-min) (line-end-position)))
+                   t)
+    (pop-to-buffer (current-buffer))))
+
+(defun bangumi-topic (kind id)
+  "Read the topic ID of KIND, `subject' or `group'."
+  (bangumi--show-thread
+   (lambda ()
+     (let ((topic (bangumi--next (format "/p1/%ss/-/topics/%d" kind id))))
+       (list :title (alist-get 'title topic)
+             :subtitle (if-let* ((group (alist-get 'group topic)))
+                           (alist-get 'title group)
+                         (bangumi--title (alist-get 'subject topic)))
+             :posts (alist-get 'replies topic))))
+   (format "%s/%s/topic/%d" bangumi-web-server kind id)))
+
+(defun bangumi-episode-comments ()
+  "Read the comments on the episode at point."
+  (interactive nil bangumi-episodes-mode)
+  (let* ((data (alist-get 'episode (bangumi--episode-at-point)))
+         (id (alist-get 'id data))
+         (title (format "%s%s %s"
+                        (alist-get (alist-get 'type data) bangumi--episode-prefixes "")
+                        (alist-get 'sort data)
+                        (bangumi--title data)))
+         (subject bangumi--subject-title))
+    (bangumi--show-thread
+     (lambda ()
+       (list :title title
+             :subtitle subject
+             :posts (bangumi--next (format "/p1/episodes/%d/comments" id))))
+     (format "%s/ep/%d" bangumi-web-server id))))
+
+(defun bangumi-blog (id)
+  "Read the blog entry ID, as a review, with its comments."
+  (bangumi--show-thread
+   (lambda ()
+     (let ((entry (bangumi--next (format "/p1/blogs/%d" id))))
+       (list :title (alist-get 'title entry)
+             :subtitle (format "%s  %s"
+                               (bangumi--user-name (alist-get 'user entry))
+                               (bangumi--time (alist-get 'createdAt entry)))
+             :body (alist-get 'content entry)
+             :posts (bangumi--next (format "/p1/blogs/%d/comments" id)))))
+   (format "%s/blog/%d" bangumi-web-server id)))
+
+(defun bangumi-thread-next-post (count)
+  "Move to the next post, or COUNT posts."
+  (interactive "p" bangumi-thread-mode bangumi-comments-mode)
+  (dotimes (_ (abs count))
+    (let ((pos (if (> count 0)
+                   (next-single-property-change
+                    (next-single-property-change (point) 'bangumi-post nil (point-max))
+                    'bangumi-post)
+                 (previous-single-property-change
+                  (or (previous-single-property-change (point) 'bangumi-post)
+                      (point-min))
+                  'bangumi-post))))
+      (when pos (goto-char pos))))
+  (beginning-of-line))
+
+(defun bangumi-thread-previous-post (count)
+  "Move to the previous post, or COUNT posts."
+  (interactive "p" bangumi-thread-mode bangumi-comments-mode)
+  (bangumi-thread-next-post (- count)))
+
+(defun bangumi-thread-browse ()
+  "Open the thread on the web."
+  (interactive nil bangumi-thread-mode)
+  (browse-url (plist-get bangumi--thread :url)))
+
+;;;;; Reviews of a subject
+
+(defvar-local bangumi--reviews-subject nil
+  "The subject whose reviews are listed, as (ID TITLE).")
+
+(defvar-keymap bangumi-reviews-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'bangumi-reviews-open
+  "b"   #'bangumi-reviews-browse)
+
+(define-derived-mode bangumi-reviews-mode tabulated-list-mode "Bangumi-Reviews"
+  "Major mode for the reviews of a subject on Bangumi.
+
+\\{bangumi-reviews-mode-map}"
+  :interactive nil
+  (setq tabulated-list-format
+        `[("Title" 50 t)
+          ("Author" 16 t)
+          ("Replies" 7 ,(lambda (a b) (< (string-to-number (aref (cadr a) 2))
+                                         (string-to-number (aref (cadr b) 2))))
+           :right-align t)
+          ("Date" 10 t)
+          ("Summary" 0 nil)]
+        tabulated-list-padding 2)
+  (setq-local revert-buffer-function #'bangumi--revert-reviews)
+  (tabulated-list-init-header))
+
+(defun bangumi--revert-reviews (&rest _)
+  "Fetch the reviews again and list them."
+  (let ((buffer (current-buffer)))
+    (message "Fetching reviews…")
+    (bangumi--fetch-pages
+     (format "/p1/subjects/%d/reviews" (car bangumi--reviews-subject))
+     nil
+     (lambda (reviews)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (setq tabulated-list-entries
+                 (mapcar (lambda (review)
+                           (let ((entry (alist-get 'entry review)))
+                             (list (alist-get 'id entry)
+                                   (vector (bangumi--clean (alist-get 'title entry))
+                                           (bangumi--user-name (alist-get 'user review))
+                                           (number-to-string
+                                            (or (alist-get 'replies entry) 0))
+                                           (if-let* ((time (alist-get 'createdAt entry)))
+                                               (format-time-string "%Y-%m-%d" time)
+                                             "")
+                                           (propertize
+                                            (replace-regexp-in-string
+                                             "[ \n]+" " "
+                                             (bangumi--clean (or (alist-get 'summary entry) "")))
+                                            'face 'shadow)))))
+                         reviews))
+           (tabulated-list-print t)
+           (message "Fetching reviews…done (%d)" (length reviews)))))
+     :server bangumi-next-server
+     :limit 20
+     :max 200)))
+
+(defun bangumi-reviews (subject-id title)
+  "List the reviews of SUBJECT-ID, called TITLE."
+  (interactive
+   (let ((collection (bangumi--collection-at-point)))
+     (list (alist-get 'subject_id collection)
+           (bangumi--title (alist-get 'subject collection))))
+   bangumi-mode)
+  (with-current-buffer (get-buffer-create (format "*Bangumi Reviews: %s*" title))
+    (bangumi-reviews-mode)
+    (setq bangumi--reviews-subject (list subject-id title))
+    (revert-buffer)
+    (pop-to-buffer (current-buffer))))
+
+(defun bangumi-reviews-open ()
+  "Read the review at point."
+  (interactive nil bangumi-reviews-mode)
+  (if-let* ((id (tabulated-list-get-id)))
+      (bangumi-blog id)
+    (user-error "No review here")))
+
+(defun bangumi-reviews-browse ()
+  "Open the review at point, or all reviews, on the web."
+  (interactive nil bangumi-reviews-mode)
+  (browse-url (if-let* ((id (tabulated-list-get-id)))
+                  (format "%s/blog/%d" bangumi-web-server id)
+                (format "%s/subject/%d/reviews" bangumi-web-server
+                        (car bangumi--reviews-subject)))))
+
+;;;;; Comments on a subject
+
+(defvar-local bangumi--comments-subject nil
+  "The subject whose comments are shown, as (ID TITLE).")
+
+(defvar-keymap bangumi-comments-mode-map
+  :parent special-mode-map
+  "n" #'bangumi-thread-next-post
+  "p" #'bangumi-thread-previous-post
+  "b" #'bangumi-comments-browse)
+
+(define-derived-mode bangumi-comments-mode special-mode "Bangumi-Comments"
+  "Major mode for the comments on a subject on Bangumi."
+  :interactive nil
+  (setq-local truncate-lines nil
+              word-wrap t)
+  (setq-local revert-buffer-function #'bangumi--revert-comments))
+
+(defun bangumi--revert-comments (&rest _)
+  "Fetch the comments again and show them."
+  (let ((buffer (current-buffer)))
+    (message "Fetching comments…")
+    (bangumi--fetch-pages
+     (format "/p1/subjects/%d/comments" (car bangumi--comments-subject))
+     nil
+     (lambda (comments)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (let ((inhibit-read-only t))
+             (erase-buffer)
+             (insert (propertize (cadr bangumi--comments-subject)
+                                 'face 'bangumi-detail-title)
+                     "\n\n")
+             (dolist (comment comments)
+               (let ((rate (alist-get 'rate comment)))
+                 (insert (propertize (bangumi--user-name (alist-get 'user comment))
+                                     'face 'bangumi-author 'bangumi-post t)
+                         (if (and rate (> rate 0)) (format "  ★%d" rate) "")
+                         "  "
+                         (propertize (bangumi--time (alist-get 'updatedAt comment))
+                                     'face 'shadow)
+                         "\n"))
+               (let ((start (point)))
+                 (insert (bangumi--bbcode (alist-get 'comment comment)) "\n\n")
+                 (add-text-properties start (point)
+                                      '(line-prefix "  " wrap-prefix "  "))))
+             (goto-char (point-min)))
+           (message "Fetching comments…done (%d)" (length comments)))))
+     :server bangumi-next-server
+     :max 200)))
+
+(defun bangumi-comments (subject-id title)
+  "Show the comments on SUBJECT-ID, called TITLE."
+  (interactive
+   (let ((collection (bangumi--collection-at-point)))
+     (list (alist-get 'subject_id collection)
+           (bangumi--title (alist-get 'subject collection))))
+   bangumi-mode)
+  (with-current-buffer (get-buffer-create (format "*Bangumi Comments: %s*" title))
+    (bangumi-comments-mode)
+    (setq bangumi--comments-subject (list subject-id title))
+    (revert-buffer)
+    (pop-to-buffer (current-buffer))))
+
+(defun bangumi-comments-browse ()
+  "Open the comments on the web."
+  (interactive nil bangumi-comments-mode)
+  (browse-url (format "%s/subject/%d/comments" bangumi-web-server
+                      (car bangumi--comments-subject))))
+
+;;;;; Groups
+
+(defvar-keymap bangumi-groups-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'bangumi-groups-open
+  "b"   #'bangumi-groups-browse)
+
+(define-derived-mode bangumi-groups-mode tabulated-list-mode "Bangumi-Groups"
+  "Major mode for your groups on Bangumi."
+  :interactive nil
+  (setq tabulated-list-format [("Group" 40 t) ("Members" 8 nil :right-align t)]
+        tabulated-list-padding 2)
+  (setq-local revert-buffer-function #'bangumi--revert-groups)
+  (tabulated-list-init-header))
+
+(defun bangumi--revert-groups (&rest _)
+  "Fetch your groups again and list them."
+  (let ((buffer (current-buffer)))
+    (bangumi--fetch-pages
+     (format "/p1/users/%s/groups" (url-hexify-string (bangumi--username)))
+     nil
+     (lambda (groups)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (setq tabulated-list-entries
+                 (mapcar (lambda (group)
+                           (list (alist-get 'name group)
+                                 (vector (bangumi--clean (alist-get 'title group))
+                                         (number-to-string
+                                          (or (alist-get 'members group) 0)))))
+                         groups))
+           (tabulated-list-print t))))
+     :server bangumi-next-server)))
+
+;;;###autoload
+(defun bangumi-groups ()
+  "List the groups that you joined on Bangumi."
+  (interactive)
+  (with-current-buffer (get-buffer-create "*Bangumi Groups*")
+    (bangumi-groups-mode)
+    (revert-buffer)
+    (pop-to-buffer-same-window (current-buffer))))
+
+(defun bangumi-groups-open ()
+  "List the topics of the group at point."
+  (interactive nil bangumi-groups-mode)
+  (let ((name (tabulated-list-get-id)))
+    (bangumi--show-topics
+     (list 'group name (aref (tabulated-list-get-entry) 0)))))
+
+(defun bangumi-groups-browse ()
+  "Open the group at point on the web."
+  (interactive nil bangumi-groups-mode)
+  (browse-url (format "%s/group/%s" bangumi-web-server (tabulated-list-get-id))))
+
 ;;;; Menu
 
 (transient-define-prefix bangumi-menu ()
@@ -1226,6 +1791,11 @@ Bangumi has text with Windows line ends, which would show as ^M."
     ("-" "Unwatch last episode" bangumi-unwatch-last :transient t)
     ("e" "Watched up to…" bangumi-set-progress)
     ("E" "Episodes" bangumi-episodes)]
+   ["Discussion"
+    ("D" "Topics" bangumi-topics)
+    ("C" "Comments" bangumi-comments)
+    ("R" "Reviews" bangumi-reviews)
+    ("G" "My groups" bangumi-groups)]
    ["List"
     ("f" "Status shown" bangumi-filter-status)
     ("T" "Type shown" bangumi-filter-type)
