@@ -138,56 +138,257 @@ which are visible if the terminal has another background."
           (subst-char-in-string ?* ?\s (aref org-indent--heading-line-prefixes i)))))
 (advice-add 'org-indent--compute-prefixes :after #'+org-indent-blank-stars)
 
-;; Agenda appearance, like that of `lifestream': the time or the days
-;; until it is due, a glyph, the title, and dimmed details at the right.
+;; Agenda appearance.  Each entry has columns: the category, the time or
+;; what is due, the TODO keyword and the priority as badges, and the
+;; title.  Tags are badges at the right edge of the window.
+(defface +org-agenda-tag
+  '((((background dark)) :background "#4a3818" :foreground "#f0c27b")
+    (t :background "#f6dcb4" :foreground "#7a4a00"))
+  "Face for tags of the entry itself in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-inherited-tag
+  '((((background dark)) :background "#2a2824" :foreground "#8f846f")
+    (t :background "#eee8de" :foreground "#8a7a62"))
+  "Face for inherited tags in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-keyword
+  '((((background dark)) :background "#8e1f1f" :foreground "#ffffff")
+    (t :background "#a51d1d" :foreground "#ffffff"))
+  "Face for TODO keywords in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-doing-keyword
+  '((((background dark)) :background "#1f5c8c" :foreground "#ffffff")
+    (t :background "#2a6fa8" :foreground "#ffffff"))
+  "Face for the DOING keyword in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-done-keyword
+  '((((background dark)) :background "#333333" :foreground "#8a8a8a")
+    (t :background "#e4e4e4" :foreground "#8a8a8a"))
+  "Face for done keywords in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-priority
+  '((((background dark)) :background "#6a3fa0" :foreground "#ffffff")
+    (t :background "#7b4bb5" :foreground "#ffffff"))
+  "Face for the priority #A in the agenda."
+  :group 'org-agenda)
+
+(defface +org-agenda-low-priority
+  '((((background dark)) :background "#3b3550" :foreground "#c8bfe0")
+    (t :background "#e2dcf0" :foreground "#4b3f70"))
+  "Face for other priorities in the agenda."
+  :group 'org-agenda)
+
+(defvar +org-agenda-keyword-faces
+  '(("DOING" . +org-agenda-doing-keyword))
+  "Alist from TODO keywords to faces of their badges.
+Others use `+org-agenda-keyword', or `+org-agenda-done-keyword' if done.")
+
+(defconst +org-agenda-category-width 14)
+(defconst +org-agenda-when-width 11)
+(defconst +org-agenda-keyword-column (+ 2 +org-agenda-category-width 1
+                                        +org-agenda-when-width 1)
+  "Column of the TODO keyword: after the indentation, category and time.")
+(defconst +org-agenda-priority-column (+ +org-agenda-keyword-column 8))
+(defconst +org-agenda-title-column (+ +org-agenda-priority-column 5))
+
 (setq org-agenda-show-all-dates nil     ; only days that have something
       org-agenda-format-date #'+org-agenda-format-date
-      org-agenda-day-face-function (lambda (_date) '(bold font-lock-keyword-face))
+      org-agenda-day-face-function
+      (lambda (_date) '(:inherit (bold font-lock-keyword-face) :underline t))
       org-agenda-prefix-format
       (mapcar (lambda (type)
                 ;; "%.0t" shows nothing, but makes Org remove the time from
                 ;; the title.
-                (cons type "  %(+org-agenda-prefix time extra category)%?.0t"))
+                (cons type (format "  %%(+org-agenda-prefix time extra category %s)%%?.0t"
+                                   (if (eq type 'agenda) "nil" "(or effort \"\")"))))
               '(agenda todo tags search))
-      ;; `+org-agenda-prefix' reads these.
-      org-agenda-scheduled-leaders '("◷" "◷-%d")
-      org-agenda-deadline-leaders '("⚑" "⚑+%d" "⚑-%d")
-      org-agenda-tags-column 62
+      ;; `+org-agenda-prefix' shows these in the time column.
+      org-agenda-scheduled-leaders '("Today" "Late %dd")
+      org-agenda-deadline-leaders '("Deadline" "In %dd" "Over %dd")
+      ;; `+org-agenda-prettify' shows tags and priorities as badges.
+      org-agenda-remove-tags t
+      org-agenda-fontify-priorities nil
       org-agenda-block-separator ""
+      org-agenda-time-leading-zero t
       ;; No lines for hours, only for the current time.
       org-agenda-time-grid '((daily today require-timed) () "" "")
-      org-agenda-current-time-string "now ────────")
+      ;; `+org-agenda-prettify' draws a line through it.
+      org-agenda-current-time-string "now")
 
 (defun +org-agenda-format-date (date)
   "Return the heading for DATE, a list (MONTH DAY YEAR)."
   (let* ((day (calendar-absolute-from-gregorian date))
          (time (org-time-from-absolute day))
-         (text (format-time-string
-                (if (equal (nth 2 date) (nth 5 (decode-time))) "%a %d %b" "%a %d %b %Y")
-                time)))
-    (pcase (- day (org-today))
-      (0 (concat "Today · " text))
-      (1 (concat "Tomorrow · " text))
-      (-1 (concat "Yesterday · " text))
-      (_ text))))
+         (relative (pcase (- day (org-today))
+                     (0 "Today") (1 "Tomorrow") (-1 "Yesterday"))))
+    (concat (format-time-string "%A, %-d %b %Y" time)
+            (and relative (concat " · " relative))
+            (format-time-string " · W%V" time))))
 
-(defun +org-agenda-prefix (time extra category)
+(defun +org-agenda--pad (string width)
+  "Truncate or pad STRING to WIDTH columns."
+  (truncate-string-to-width string width nil ?\s "…"))
+
+(defvar +org-agenda-generic-categories '("Project")
+  "Categories that are shown as the title of the file instead.")
+
+(defun +org-agenda--denote-title (name)
+  "Return the title in NAME if it is a Denote file name, otherwise nil."
+  (when (string-match "\\`[0-9]\\{8\\}T[0-9]\\{6\\}--\\([^_.]*\\)" name)
+    (string-replace "-" " " (match-string 1 name))))
+
+(defun +org-agenda--category-name (category)
+  "Return a short name for CATEGORY of the entry at point.
+For a Denote file, this is the title in its name."
+  (let* ((name (if (stringp category) category ""))
+         (file (and (member name +org-agenda-generic-categories)
+                    (derived-mode-p 'org-mode)
+                    (buffer-file-name (buffer-base-buffer))))
+         (name (or (and file (+org-agenda--denote-title
+                              (file-name-nondirectory file)))
+                   (+org-agenda--denote-title name)
+                   name)))
+    (if (string-empty-p name)
+        name
+      (concat (upcase (substring name 0 1)) (substring name 1)))))
+
+(defun +org-agenda--when-face (extra)
+  "Return the face for the leader EXTRA of an agenda entry."
+  (cond ((string-match-p "\\`\\(?:Over\\|Deadline\\)" extra) 'error)
+        ((string-prefix-p "Late" extra) 'warning)
+        ((string-prefix-p "In " extra) 'default)
+        (t 'shadow)))
+
+(defun +org-agenda--days-from-today (time)
+  "Return the number of days from today until TIME, or nil if TIME is nil."
+  (and time (- (time-to-days time) (org-today))))
+
+(defun +org-agenda--overdue ()
+  "Return how late the entry at point is, like \"Over 3d\", or nil.
+\"Over\" is for a deadline and \"Late\" for a scheduled date."
+  (let ((deadline (+org-agenda--days-from-today (org-get-deadline-time (point))))
+        (scheduled (+org-agenda--days-from-today (org-get-scheduled-time (point)))))
+    (cond ((and deadline (< deadline 0)) (format "Over %dd" (- deadline)))
+          ((and scheduled (< scheduled 0)) (format "Late %dd" (- scheduled))))))
+
+(defun +org-agenda--task-when (effort)
+  "Return the time column for the task at point in a list of tasks.
+This is how late it is, otherwise its EFFORT, otherwise when it is due."
+  (when (derived-mode-p 'org-mode)
+    (or (+org-agenda--overdue)
+        (and effort (not (string-empty-p effort)) effort)
+        (pcase (+org-agenda--days-from-today (org-get-deadline-time (point)))
+          ('nil nil)
+          (0 "Deadline")
+          (days (format "In %dd" days))))))
+
+(defun +org-agenda-prefix (time extra category &optional effort)
   "Return what is shown before the title of an agenda entry.
-TIME, EXTRA and CATEGORY are those of `org-agenda-format-item'."
+TIME, EXTRA and CATEGORY are those of `org-agenda-format-item'.  EFFORT
+is non-nil in lists of tasks, and then a string, maybe empty."
   (pcase-let* ((`(,start ,end) (split-string time "-"))
-               (known (string-match "\\`\\([◷⚑]\\)\\([-+][0-9]+\\)?\\'" extra))
-               (glyph (cond (known (match-string 1 extra))
-                            ;; The time grid has no category.
-                            ((equal category "") " ")
-                            (t "○")))
-               (days (and known (match-string 2 extra)))
-               (days (and days (concat days "d")))
-               (timed (not (string-empty-p start))))
-    (concat (format "%5s  %s " (if timed start (or days "")) glyph)
-            (and end (format "–%s " end))
-            (and timed days (concat days " "))
-            (and (not known) (not (string-empty-p extra))
-                 (concat (string-trim extra) " ")))))
+               (extra (string-trim (or extra "")))
+               (timed (not (string-empty-p start)))
+               (when (cond (timed (if end (concat start "-" end) start))
+                           ((not (string-empty-p extra)) extra)
+                           (effort (or (+org-agenda--task-when effort) ""))
+                           ((equal category "") "")
+                           (t "All day"))))
+    (concat (propertize (+org-agenda--pad
+                         (+org-agenda--category-name category)
+                         +org-agenda-category-width)
+                        '+org-agenda-face 'shadow)
+            " "
+            (propertize (+org-agenda--pad when +org-agenda-when-width)
+                        '+org-agenda-when t
+                        '+org-agenda-face (if timed
+                                              'default
+                                            (+org-agenda--when-face when)))
+            " ")))
+
+;; The view `C-c a n': today, what is late, and what to do next.
+(defun +org-agenda--skip-unless (keep)
+  "Skip the entry at point unless KEEP returns non-nil there.
+For `org-agenda-skip-function'."
+  (unless (save-excursion (funcall keep))
+    (or (outline-next-heading) (point-max))))
+
+(defun +org-agenda--focus-p ()
+  "Return non-nil if the entry at point has priority A or is in progress."
+  (or (eq (org-element-property :priority (org-element-at-point)) ?A)
+      (equal (org-get-todo-state) "DOING")))
+
+(defun +org-agenda--project-p ()
+  "Return non-nil if the entry at point belongs to a project."
+  (member "project" (org-get-tags)))
+
+(defun +org-agenda--subheader (text)
+  "Return TEXT as the header of a group within a block of the agenda."
+  (propertize (concat "\n  " (upcase text)) '+org-agenda-subheader t))
+
+
+(setq org-agenda-custom-commands
+      `(("n" "Today and next actions"
+         ((agenda ""
+                  ((org-agenda-overriding-header "Schedule")
+                   (org-agenda-span 'day)
+                   (org-agenda-start-day nil)
+                   (org-agenda-show-all-dates t)
+                   ;; Those are in the next block.
+                   (org-scheduled-past-days 0)
+                   (org-deadline-past-days 0)))
+          (todo ""
+                ((org-agenda-overriding-header "\nOverdue & Missed\n")
+                 (org-agenda-block-separator ?─)
+                 (org-agenda-skip-function
+                  '(+org-agenda--skip-unless
+                    (lambda () (and (not (org-is-habit-p)) (+org-agenda--overdue)))))))
+          (todo ""
+                ((org-agenda-overriding-header
+                  ,(concat "\nNext Actions" (+org-agenda--subheader "Focus (#A, DOING)")))
+                 (org-agenda-block-separator ?─)
+                 ;; Scheduled tasks and near deadlines are above.
+                 (org-agenda-todo-ignore-scheduled 'all)
+                 (org-agenda-todo-ignore-deadlines 'near)
+                 (org-agenda-skip-function
+                  '(+org-agenda--skip-unless #'+org-agenda--focus-p))))
+          (todo ""
+                ((org-agenda-overriding-header
+                  ,(+org-agenda--subheader "Projects"))
+                 (org-agenda-block-separator nil)
+                 (org-agenda-todo-ignore-scheduled 'all)
+                 (org-agenda-todo-ignore-deadlines 'near)
+                 (org-agenda-skip-function
+                  '(+org-agenda--skip-unless
+                    (lambda () (and (not (+org-agenda--focus-p))
+                                    (+org-agenda--project-p)))))))
+          (todo ""
+                ((org-agenda-overriding-header
+                  ,(+org-agenda--subheader "Single actions"))
+                 (org-agenda-block-separator nil)
+                 (org-agenda-todo-ignore-scheduled 'all)
+                 (org-agenda-todo-ignore-deadlines 'near)
+                 (org-agenda-skip-function
+                  '(+org-agenda--skip-unless
+                    (lambda () (not (or (+org-agenda--focus-p)
+                                        (+org-agenda--project-p))))))))))))
+
+(defun +org-agenda--apply-faces (start end)
+  "Apply the faces that `+org-agenda-prefix' chose between START and END.
+Org replaces the faces of the prefix, so they are stored in another
+property."
+  (let ((pos start))
+    (while (< pos end)
+      (let ((next (next-single-property-change pos '+org-agenda-face nil end))
+            (face (get-text-property pos '+org-agenda-face)))
+        (when face
+          (put-text-property pos next 'face face))
+        (setq pos next)))))
 
 (defun +org-agenda-mode-setup ()
   "Use colors only for what is due."
@@ -203,7 +404,7 @@ TIME, EXTRA and CATEGORY are those of `org-agenda-format-item'."
 (add-hook 'org-agenda-mode-hook #'+org-agenda-mode-setup)
 
 (defun +org-agenda-prettify ()
-  "Dim details, show categories at the right, and separate days.
+  "Show badges and tags, and separate days.
 Org calls this for the whole agenda, and for single lines that changed."
   (let ((inhibit-read-only t))
     (save-excursion
@@ -211,6 +412,15 @@ Org calls this for the whole agenda, and for single lines that changed."
       (while (not (eobp))
         (cond ((org-get-at-bol 'org-hd-marker)
                (+org-agenda-prettify-line))
+              ((looking-at-p "─+$")
+               (put-text-property (point) (line-end-position) 'face 'shadow))
+              ((get-text-property (point) '+org-agenda-subheader)
+               (put-text-property (point) (line-end-position)
+                                  'face '(:inherit shadow :weight bold)))
+              ((and (org-get-at-bol 'time-of-day)
+                    (text-property-any (point) (line-end-position)
+                                       'face 'org-agenda-current-time))
+               (+org-agenda--now-line))
               ((org-get-at-bol 'org-agenda-date-header)
                (unless (or (bobp) (eq (char-before (1- (point))) ?\n))
                  ;; The point must stay at the heading.
@@ -219,28 +429,180 @@ Org calls this for the whole agenda, and for single lines that changed."
         (forward-line 1)))))
 (add-hook 'org-agenda-finalize-hook #'+org-agenda-prettify)
 
+(defun +org-agenda--rule (width)
+  "Return a line WIDTH columns wide."
+  (propertize (make-string (max 0 width) ?─) 'face 'org-agenda-current-time))
+
+(defun +org-agenda--now-line ()
+  "Draw a line through the current time at point, across the window."
+  (let ((start (point)))
+    (when (and (not (get-text-property start '+org-agenda-pretty))
+               (looking-at "\\( *\\)\\([0-9:]+\\)\\( +\\)now"))
+      (put-text-property start (1+ start) '+org-agenda-pretty t)
+      (put-text-property (match-beginning 1) (match-end 1) 'display
+                         (concat "  " (+org-agenda--rule
+                                       (- (match-end 1) start 3))
+                                 " "))
+      (put-text-property (match-beginning 3) (match-end 3) 'display
+                         (concat " " (+org-agenda--rule
+                                      (- (match-end 3) (match-beginning 3) 2))
+                                 " "))
+      (add-face-text-property (match-beginning 2) (match-end 0) 'bold)
+      (save-excursion
+        (goto-char (match-end 0))
+        (insert (propertize
+                 " " 'display
+                 (concat " " (+org-agenda--rule
+                              (- (window-max-chars-per-line)
+                                 (current-column) 3)))))))))
+
+(defun +org-agenda--align (start end column)
+  "Show the text from START to END as space up to COLUMN."
+  (put-text-property start end 'display `(space :align-to ,column)))
+
+(defun +org-agenda--badge (start end text face)
+  "Show the text from START to END as a badge with TEXT and FACE."
+  (put-text-property start end 'display
+                     (propertize (concat " " text " ") 'face face)))
+
 (defun +org-agenda-prettify-line ()
   "Prettify the agenda entry at point."
   (let* ((start (point))
          (end (line-end-position))
-         (title (text-property-any start end 'org-heading t))
-         (category (org-get-at-bol 'org-category)))
-    (when title
-      (put-text-property start title 'face 'shadow)
-      (save-excursion
-        (when (re-search-forward "[◷⚑]" title t)
-          (put-text-property (1- (point)) (point) 'face
-                             (if (eq (char-before) ?⚑) 'error 'success)))))
-    (unless (or (member category '(nil ""))
-                (text-property-any start end '+org-agenda-category t))
-      (save-excursion
-        (goto-char end)
-        (let ((properties (text-properties-at start)))
-          (insert (apply #'propertize
-                         (concat (make-string (max 2 (- 62 (current-column))) ?\s)
-                                 category)
-                         (append '(face shadow +org-agenda-category t)
-                                 (org-plist-delete properties 'face)))))))))
+         (title (text-property-any start end 'org-heading t)))
+    (unless (or (= start end) (get-text-property start '+org-agenda-pretty))
+      (put-text-property start (1+ start) '+org-agenda-pretty t)
+      (+org-agenda--apply-faces start (or title end))
+      (when (org-get-at-bol 'org-habit-p)
+        (+org-agenda--show-habit start (or title end)))
+      (when (and title (> title start))
+        (+org-agenda--badges title end))
+      (+org-agenda--insert-tags end))))
+
+(defun +org-agenda--badges (title end)
+  "Show the TODO keyword and priority at TITLE as badges in columns.
+END is the end of the line."
+  (save-excursion
+    (goto-char title)
+    (let ((state (org-get-at-bol 'todo-state))
+          ;; The space before the next column.
+          (gap (1- title)))
+      (when (and state (looking-at (concat (regexp-quote state) "\\( +\\)")))
+        (+org-agenda--badge
+         (point) (match-beginning 1) state
+         (cond ((cdr (assoc state +org-agenda-keyword-faces)))
+               ((member state org-done-keywords-for-agenda)
+                '+org-agenda-done-keyword)
+               (t '+org-agenda-keyword)))
+        (setq gap (match-beginning 1))
+        (goto-char gap))
+      (when (looking-at " *\\(\\[#\\(.\\)\\]\\)\\( +\\)")
+        (+org-agenda--align gap (max (1+ gap) (match-beginning 1))
+                            +org-agenda-priority-column)
+        (+org-agenda--badge (match-beginning 1) (match-end 1)
+                            (concat "#" (match-string 2))
+                            (if (equal (match-string 2) "A")
+                                '+org-agenda-priority
+                              '+org-agenda-low-priority))
+        (setq gap (match-beginning 3))
+        (goto-char gap))
+      (skip-chars-forward " " end)
+      (+org-agenda--align gap (max (1+ gap) (point))
+                          +org-agenda-title-column))))
+
+;; Habits.  `+org-agenda-prettify' draws the consistency graph on a row
+;; of its own under the title, as Org's would overwrite the columns.
+(with-eval-after-load 'org-agenda
+  (require 'org-habit)
+  (advice-add 'org-habit-insert-consistency-graphs :override #'ignore))
+(setq org-habit-preceding-days 21
+      org-habit-following-days 7)
+
+(defun +org-agenda--habit-graph ()
+  "Return the consistency graph of the habit at point, or nil."
+  (when-let* ((habit (org-get-at-bol 'org-habit-p)))
+    (let ((moment (time-subtract nil (* 3600 org-extend-today-until))))
+      (org-habit-build-graph
+       habit
+       (time-subtract moment (days-to-time org-habit-preceding-days))
+       moment
+       (time-add moment (days-to-time org-habit-following-days))))))
+
+(defun +org-agenda--show-habit (start end)
+  "Show \"Habit\" in the time column of the line from START to END.
+A habit that is late keeps the days, as in \"Habit 3d\", and one at a
+time of day keeps the time."
+  (when-let* ((from (text-property-any start end '+org-agenda-when t))
+              (to (or (text-property-not-all from end '+org-agenda-when t) end))
+              (when (string-trim (buffer-substring-no-properties from to)))
+              ((not (string-match-p "\\`[0-9]" when))))
+    (let* ((late (string-match "\\`Late \\(.*\\)" when))
+           (text (if late (concat "Habit " (match-string 1 when)) "Habit")))
+      (put-text-property from to 'display
+                         (propertize (+org-agenda--pad text (- to from))
+                                     'face (if late 'warning 'shadow))))))
+
+(defun +org-agenda--insert-at-eol (string)
+  "Insert STRING at the end of the line, with the properties of the line."
+  (save-excursion
+    (let ((properties (text-properties-at (line-beginning-position))))
+      (dolist (property '(face display +org-agenda-pretty +org-agenda-when
+                               +org-agenda-face))
+        (setq properties (org-plist-delete properties property)))
+      (end-of-line)
+      (insert (apply #'propertize string properties)))))
+
+(defvar +org-agenda-detail-properties
+  '(("LOCATION" . "@ ") ("DELEGATED" . "→ "))
+  "Properties shown dimmed before the tags, with their prefixes.")
+
+(defun +org-agenda--details ()
+  "Return the details of the entry at point, from its properties."
+  (when-let* ((marker (org-get-at-bol 'org-hd-marker))
+              ((buffer-live-p (marker-buffer marker))))
+    (string-join
+     (delq nil (mapcar (pcase-lambda (`(,property . ,prefix))
+                         (when-let* ((value (org-entry-get marker property)))
+                           (concat prefix value)))
+                       +org-agenda-detail-properties))
+     "  ")))
+
+(defun +org-agenda--insert-tags (_end)
+  "Insert the tags of the entry at point as badges at the right edge.
+Tags of the entry itself come first, inherited ones are dimmed.  For
+a habit, also insert its consistency graph under the title."
+  (let* ((tags (org-get-at-bol 'tags))
+         (inherited (seq-filter (lambda (tag)
+                                  (get-text-property 0 'inherited tag))
+                                tags))
+         (badges
+          (mapconcat
+           (lambda (tag)
+             (propertize (concat " " (substring-no-properties tag) " ")
+                         'face (if (memq tag inherited)
+                                   '+org-agenda-inherited-tag
+                                 '+org-agenda-tag)))
+           (append (seq-difference tags inherited #'eq) inherited)
+           " "))
+         (details (+org-agenda--details))
+         (badges (if (member details '(nil ""))
+                     badges
+                   (concat (propertize details 'face 'shadow)
+                           (and (not (string-empty-p badges)) "  ")
+                           badges)))
+         (graph (+org-agenda--habit-graph)))
+    (unless (string-empty-p badges)
+      (+org-agenda--insert-at-eol
+       (concat "  "
+               (propertize " " 'display
+                           `(space :align-to
+                                   (- right ,(1+ (string-width badges)))))
+               badges)))
+    (when graph
+      (+org-agenda--insert-at-eol
+       (propertize " " 'display
+                   (concat "\n" (make-string +org-agenda-title-column ?\s)
+                           graph))))))
 
 ;; LaTeX preview
 (setq org-latex-preview-ltxpng-directory (no-littering-expand-var-file-name "org/ltxpng"))
