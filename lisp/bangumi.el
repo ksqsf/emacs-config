@@ -1425,7 +1425,8 @@ them as it does other temporary files."
   "What the thread buffer shows, a plist.
 `:fetch' is a function that returns a plist with `:title',
 `:subtitle', `:body' (text before the posts, or nil) and `:posts'.
-`:url' is the page of the thread on the web.")
+`:url' is the page of the thread on the web.  `:title' and `:subtitle'
+are those last shown.")
 
 (defvar-keymap bangumi-thread-mode-map
   :parent special-mode-map
@@ -1475,6 +1476,9 @@ Its replies follow, one level deeper."
   "Fetch the thread again and show it."
   (let ((thread (funcall (plist-get bangumi--thread :fetch)))
         (inhibit-read-only t))
+    (setq bangumi--thread (plist-put (plist-put bangumi--thread
+                                                :title (plist-get thread :title))
+                                     :subtitle (plist-get thread :subtitle)))
     (erase-buffer)
     (insert (propertize (bangumi--clean (plist-get thread :title))
                         'face 'bangumi-detail-title)
@@ -1518,22 +1522,33 @@ See `bangumi--thread'."
              :posts (alist-get 'replies topic))))
    (format "%s/%s/topic/%d" bangumi-web-server kind id)))
 
-(defun bangumi-episode-comments ()
-  "Read the comments on the episode at point."
-  (interactive nil bangumi-episodes-mode)
-  (let* ((data (alist-get 'episode (bangumi--episode-at-point)))
-         (id (alist-get 'id data))
-         (title (format "%s%s %s"
-                        (alist-get (alist-get 'type data) bangumi--episode-prefixes "")
-                        (alist-get 'sort data)
-                        (bangumi--title data)))
-         (subject bangumi--subject-title))
-    (bangumi--show-thread
-     (lambda ()
-       (list :title title
-             :subtitle subject
-             :posts (bangumi--next (format "/p1/episodes/%d/comments" id))))
-     (format "%s/ep/%d" bangumi-web-server id))))
+(defun bangumi--episode-name (episode)
+  "Return the name of EPISODE, with its number, like \"SP1 Title\"."
+  (format "%s%s %s"
+          (alist-get (alist-get 'type episode) bangumi--episode-prefixes "")
+          (alist-get 'sort episode)
+          (bangumi--title episode)))
+
+(defun bangumi-episode-comments (id &optional title subject)
+  "Read the comments on the episode ID, called TITLE, of SUBJECT.
+Interactively, the episode at point.  Without TITLE and SUBJECT, they
+are fetched."
+  (interactive
+   (let ((data (alist-get 'episode (bangumi--episode-at-point))))
+     (list (alist-get 'id data) (bangumi--episode-name data) bangumi--subject-title))
+   bangumi-episodes-mode)
+  (bangumi--show-thread
+   (lambda ()
+     (unless title
+       (let ((episode (bangumi--next (format "/p1/episodes/%d" id))))
+         (setq title (bangumi--episode-name episode)
+               subject (bangumi--title
+                        (bangumi--next (format "/p1/subjects/%d"
+                                               (alist-get 'subjectID episode)))))))
+     (list :title title
+           :subtitle subject
+           :posts (bangumi--next (format "/p1/episodes/%d/comments" id))))
+   (format "%s/ep/%d" bangumi-web-server id)))
 
 (defun bangumi-blog (id)
   "Read the blog entry ID, as a review, with its comments."
@@ -1785,6 +1800,29 @@ See `bangumi--thread'."
   "Open the group at point on the web."
   (interactive nil bangumi-groups-mode)
   (browse-url (format "%s/group/%s" bangumi-web-server (tabulated-list-get-id))))
+
+;;;;; Links
+
+;;;###autoload
+(defun bangumi-open-url (url)
+  "Show URL, a page on Bangumi, in Emacs if it can, or else on the web.
+Topics, episodes, reviews and the comments on subjects are shown in
+Emacs.  Return non-nil if it was."
+  (interactive "sBangumi URL: ")
+  (let ((path (url-filename (url-generic-parse-url url))))
+    (pcase path
+      ((rx bos "/" (let kind (or "subject" "group")) "/topic/" (let id (+ digit)))
+       (bangumi-topic (intern kind) (string-to-number id)) t)
+      ((rx bos "/ep/" (let id (+ digit)))
+       (bangumi-episode-comments (string-to-number id)) t)
+      ((rx bos "/blog/" (let id (+ digit)))
+       (bangumi-blog (string-to-number id)) t)
+      ((rx bos "/subject/" (let id (+ digit)) "/comments")
+       (let ((id (string-to-number id)))
+         (bangumi-comments id (bangumi--title
+                               (bangumi--next (format "/p1/subjects/%d" id)))))
+       t)
+      (_ (browse-url url) nil))))
 
 ;;;; Menu
 

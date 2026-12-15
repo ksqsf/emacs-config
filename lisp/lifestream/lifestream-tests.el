@@ -15,6 +15,7 @@
 (require 'lifestream-denote)
 (require 'lifestream-elfeed)
 (require 'lifestream-eww)
+(require 'lifestream-bangumi)
 (require 'lifestream-git)
 (require 'lifestream-org)
 (require 'lifestream-summary)
@@ -737,6 +738,45 @@
                            '("eww:https://x.org/a?b=1" "web" "x.org" "Page")))
             (setq-local eww-data '(:url "file:///etc/passwd" :title "x"))
             (should-not (lifestream-eww--describe)))
+        (kill-buffer buffer)))))
+
+(defvar bangumi--thread)
+(defvar bangumi--comments-subject)
+(defvar bangumi-web-server)
+
+(ert-deftest lifestream-bangumi ()
+  ;; Load it now, so that it does not replace the stub below.
+  (skip-unless (require 'bangumi nil t))
+  (lifestream-tests--with-env
+    (lifestream-mode 1)
+    (lifestream-bangumi-mode 1)
+    (let ((lifestream-visit-delay 0.01)
+          (bangumi-web-server "https://bgm.tv")
+          (buffer (generate-new-buffer "bangumi"))
+          opened)
+      (unwind-protect
+          (cl-letf (((symbol-function 'bangumi-open-url)
+                     (lambda (url) (setq opened url))))
+            (switch-to-buffer buffer)
+            (setq major-mode 'bangumi-thread-mode)
+            (setq-local bangumi--thread
+                        '(:url "https://bgm.tv/subject/topic/1" :title "A topic"
+                          :subtitle "A show"))
+            (lifestream--on-window-change)
+            (sleep-for 0.05)
+            (should (equal (take 4 (cdar (lifestream-tests--docs)))
+                           '("bangumi:https://bgm.tv/subject/topic/1" "bangumi"
+                             "A show" "A topic")))
+            (should (lifestream-bangumi--open "https://bgm.tv/subject/topic/1" "A show"))
+            (should (equal opened "https://bgm.tv/subject/topic/1"))
+            ;; Not before it is shown.
+            (setq-local bangumi--thread '(:url "https://bgm.tv/ep/2"))
+            (should-not (lifestream-bangumi--describe))
+            (setq major-mode 'bangumi-comments-mode)
+            (setq-local bangumi--comments-subject '(3 "Show"))
+            (should (equal (lifestream-bangumi--describe)
+                           '(:id "https://bgm.tv/subject/3/comments"
+                             :title "Comments on Show" :file "Show"))))
         (kill-buffer buffer)))))
 
 (defvar elfeed-db-directory)

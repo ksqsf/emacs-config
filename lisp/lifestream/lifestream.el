@@ -44,6 +44,7 @@
 ;; - `lifestream-git-mode' shows your commits.
 ;; - `lifestream-elfeed-mode' adds feed entries.
 ;; - `lifestream-eww-mode' adds web pages.
+;; - `lifestream-bangumi-mode' adds what you read on Bangumi.
 ;; - `lifestream-org-mode' adds Org tasks done, clocked and captured.
 ;; - `lifestream-org-agenda-mode' shows your agenda as the future.
 ;;
@@ -88,7 +89,8 @@
   :type 'file)
 
 (defconst lifestream--included-providers
-  '(denote terminal agent-shell git gnus mu4e notmuch elfeed eww org org-agenda)
+  '(denote terminal agent-shell git gnus mu4e notmuch elfeed eww bangumi org
+    org-agenda)
   "Names of the providers that come with Lifestream.")
 
 (defcustom lifestream-providers nil
