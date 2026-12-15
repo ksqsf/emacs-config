@@ -54,19 +54,23 @@
 ;; Appearance, like `lifestream'
 (defun +ibuffer-prettify-group (insert name display-name filter-string format buffers)
   "Call INSERT, and show the group as a plain heading with a count.
+The \"[ \" and \" ]\" around the name are replaced in the text itself,
+not hidden, so that point never lands on invisible text.
 The other arguments are those of `ibuffer-insert-filter-group'."
   (let ((start (point)))
     (funcall insert name display-name filter-string format buffers)
     (save-excursion
       (goto-char start)
-      (let ((end (pos-eol)))
-        (put-text-property start (+ start 2) 'display "")
-        (put-text-property (- end 2) end 'display
-                           (propertize (format "  %d" (length buffers)) 'face 'shadow))
-        ;; An empty line above, which commands do not see.
-        (let ((overlay (make-overlay start end)))
-          (overlay-put overlay 'evaporate t)
-          (overlay-put overlay 'before-string "\n"))))))
+      (delete-char 2)                   ; "[ "
+      (goto-char (pos-eol))
+      (let ((props (text-properties-at (1- (point)))))
+        (delete-char -2)                ; " ]"
+        (insert (apply #'propertize (format "  %d" (length buffers))
+                       (plist-put (copy-sequence props) 'font-lock-face 'shadow))))
+      ;; An empty line above, which commands do not see.
+      (let ((overlay (make-overlay start (pos-eol))))
+        (overlay-put overlay 'evaporate t)
+        (overlay-put overlay 'before-string "\n")))))
 
 (with-eval-after-load 'ibuffer
   (advice-add 'ibuffer-insert-filter-group :around #'+ibuffer-prettify-group)
