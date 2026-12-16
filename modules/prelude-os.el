@@ -68,4 +68,10 @@ of the box `(w h)' inside the box `(cw ch)'."
          (center (ct/frame-get-center frame)))
     (apply 'set-frame-position (flatten-list (list frame center)))))
 
+;; Prettify proced: colors for users, PIDs and memory, the current line
+;; highlighted, and the list kept up to date while it is shown.
+(setq proced-enable-color-flag t
+      proced-auto-update-flag 'visible)
+(add-hook 'proced-mode-hook #'hl-line-mode)
+
 (provide 'prelude-os)

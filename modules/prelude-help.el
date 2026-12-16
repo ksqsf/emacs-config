@@ -135,7 +135,7 @@ The link is obtained as if it was returned from
   :defer t
   :hook (Info-selection . info-colors-fontify-node))
 
-;; Prettify Info: a centered reading column, some air between lines,
+;; Prettify Info: some air between lines,
 ;; larger headings and bullets for menu entries.
 
 (defun +Info-bulletize-menu ()
@@ -151,10 +151,7 @@ This uses a display property, as Info parses the text itself."
 
 (defun +Info-prettify ()
   "Set up the look of an Info buffer."
-  (setq-local line-spacing 0.15
-              visual-fill-column-width 82
-              visual-fill-column-center-text t)
-  (visual-fill-column-mode 1))
+  (setq-local line-spacing 0.15))
 
 (with-eval-after-load 'info
   (set-face-attribute 'info-title-1 nil :height 1.5)
@@ -164,5 +161,58 @@ This uses a display property, as Info parses the text itself."
   (set-face-attribute 'info-menu-header nil :inherit 'info-title-4)
   (add-hook 'Info-mode-hook #'+Info-prettify)
   (add-hook 'Info-selection-hook #'+Info-bulletize-menu))
+
+;; Prettify Help: the first line as a title, the signature set apart,
+;; and the notes at the end dimmed.
+
+(defface +help-title '((t :inherit bold :height 1.2))
+  "Face for the first line of a description in Help."
+  :group 'help)
+
+(defface +help-signature '((t :inherit font-lock-function-name-face))
+  "Face for the signature of a function in Help."
+  :group 'help)
+
+(defun +help-margins ()
+  "Give Help buffers margins and some air between lines."
+  (setq-local line-spacing 0.1)
+  (setq left-margin-width 2
+        right-margin-width 2))
+
+(defun +help-fontify (&optional buffer)
+  "Style the description in the Help BUFFER, or the current buffer.
+It runs after `help-make-xrefs', which Help calls once BUFFER is full."
+  (with-current-buffer (or buffer (current-buffer))
+  (when (derived-mode-p 'help-mode)
+    (with-demoted-errors "+help-fontify: %S"
+      (let ((inhibit-read-only t))
+        (with-silent-modifications
+          (save-excursion
+            (goto-char (point-min))
+            (when (looking-at "\\(\\S-+\\) \\(?:is\\|runs\\) .*$")
+              (let ((name (match-string 1)))
+                (add-face-text-property (match-beginning 0) (match-end 0) '+help-title)
+                (when (re-search-forward
+                       (concat "^(" (regexp-quote name) "\\(?:[ )].*\\)?$") nil t)
+                  (add-face-text-property (match-beginning 0) (match-end 0)
+                                          '+help-signature))))
+            (goto-char (point-min))
+            (while (re-search-forward "^Inferred type: .*$" nil t)
+              (add-face-text-property (match-beginning 0) (match-end 0) 'shadow t))
+            ;; The indented notes at the end: where it came from, its group...
+            (goto-char (point-max))
+            (when (re-search-backward
+                   (concat "^  \\(?:Probably introduced\\|Other relevant\\|"
+                           "You can customize\\|Automatically becomes\\)")
+                   nil t)
+              (while (and (not (bobp))
+                          (save-excursion (forward-line -1) (looking-at-p "  \\S-")))
+                (forward-line -1))
+              (let ((start (point)))
+                (while (looking-at-p "  \\S-") (forward-line 1))
+                (add-face-text-property start (point) 'shadow t))))))))))
+
+(add-hook 'help-mode-hook #'+help-margins)
+(advice-add 'help-make-xrefs :after #'+help-fontify)
 
 (provide 'prelude-help)

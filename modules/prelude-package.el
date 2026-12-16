@@ -21,6 +21,12 @@
 ;; Package menu UI
 (setq package-menu-use-current-if-no-marks nil)
 
+;; Prettify the package menu: the current line highlighted, and the
+;; descriptions dimmed so the names stand out.
+(with-eval-after-load 'package
+  (set-face-attribute 'package-description nil :inherit 'shadow))
+(add-hook 'package-menu-mode-hook #'hl-line-mode)
+
 ;; Marry package-vc with use-package.  Quelpa is too heavy.
 (require 'vc-use-package)
 

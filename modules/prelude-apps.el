@@ -197,6 +197,30 @@
         ("Europe/Paris" "France")
         ("America/New_York" "New York")
         ("America/Los_Angeles" "Los Angeles")))
+;; Short names, and the times in one column whatever the day.
+(setq world-clock-time-format "%a %e %b  %R  %Z")
+
+;; Prettify the calendar: ISO week numbers at the left, today in bold,
+;; and holidays marked.  The list of holidays is in private/.
+(defun +calendar-week-number ()
+  "Return the ISO week of the row of the calendar being drawn.
+It is evaluated by `calendar-intermonth-text', with DAY, MONTH and
+YEAR bound to a day of the row: the first of the month in its first row."
+  (with-no-warnings
+    (let* ((date (calendar-absolute-from-gregorian (list month day year)))
+           (start (- date (mod (- (calendar-day-of-week (list month day year))
+                                  calendar-week-start-day)
+                               7)))
+           (monday (+ start (mod (- 1 calendar-week-start-day) 7))))
+      (propertize (format "%2d" (car (calendar-iso-from-absolute monday)))
+                  'font-lock-face 'shadow))))
+
+(with-eval-after-load 'calendar
+  (setq calendar-intermonth-text '(+calendar-week-number)
+        calendar-intermonth-header (propertize "Wk" 'font-lock-face 'shadow)
+        calendar-mark-holidays-flag t)
+  (set-face-attribute 'calendar-today nil :inherit '(bold warning))
+  (add-hook 'calendar-today-visible-hook #'calendar-mark-today))
 
 ;; beancount
 (use-package beancount
@@ -221,7 +245,24 @@
   :defer t
   :config
   (setq shr-indentation 4)
-  (setq shr-max-inline-image-size '(800 . 600)))
+  (setq shr-max-inline-image-size '(800 . 600))
+  ;; Prettify: lines of a readable length, larger headings, round bullets.
+  (setq shr-max-width 80
+        shr-bullet "• "
+        shr-discard-aria-hidden t)
+  (pcase-dolist (`(,face . ,height) '((shr-h1 . 1.5) (shr-h2 . 1.3) (shr-h3 . 1.15)
+                                      (shr-h4 . 1.05) (shr-h5 . 1.0) (shr-h6 . 1.0)))
+    (when (facep face)
+      (set-face-attribute face nil :height height :weight 'bold))))
+
+(defun +eww-prettify ()
+  "Give the page of eww some air between lines."
+  (setq-local line-spacing 0.15))
+
+(use-package eww
+  :ensure nil
+  :defer t
+  :hook (eww-mode . +eww-prettify))
 
 ;; lifestream (vibeslop)
 (use-package lifestream

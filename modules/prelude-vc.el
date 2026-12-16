@@ -182,7 +182,7 @@ Emacs shows `display' properties where hidden text starts."
       (save-excursion
         (let ((end (point)))
           (goto-char start)
-          (while (re-search-forward "^[A-Z][a-z]+: +" end t)
+          (while (re-search-forward "^[A-Z][A-Za-z]+: +" end t)
             (put-text-property (match-beginning 0) (match-end 0)
                                'font-lock-face 'shadow)))))))
 
@@ -198,6 +198,12 @@ Emacs shows `display' properties where hidden text starts."
   ;; Ages of commits at the right.
   (setq magit-status-margin '(t age-abbreviated magit-log-margin-width nil 18))
   (advice-add 'magit-insert-status-headers :around #'+magit-dim-labels))
+(with-eval-after-load 'magit-log
+  ;; Authors and short ages at the right, as in the status buffer.
+  (setq magit-log-margin '(t age-abbreviated magit-log-margin-width t 18)))
+(with-eval-after-load 'magit-diff
+  ;; Author:, CommitDate:... of a commit.
+  (advice-add 'magit-insert-revision-headers :around #'+magit-dim-labels))
 (add-hook 'enable-theme-functions #'+magit-set-faces)
 
 ;; `;' writes a note on a diff, `M-;' lists them, `C-c ;' sends all to a coding agent.

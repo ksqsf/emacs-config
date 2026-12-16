@@ -30,6 +30,25 @@
 ;; compilation
 (setq compilation-scroll-output 'first-error)
 
+;; Prettify compilation and grep buffers: the colors that programs print,
+;; messages without underlines, the current one highlighted, grep
+;; results under the names of their files, and the header dimmed.
+(setq compilation-message-face 'default
+      next-error-message-highlight t
+      grep-use-headings t
+      xref-file-name-display 'project-relative)
+(add-hook 'compilation-filter-hook #'ansi-color-compilation-filter)
+(with-eval-after-load 'compile
+  (font-lock-add-keywords
+   'compilation-mode
+   '(("^-\\*- mode: compilation;.*-\\*-$" 0 'shadow t)
+     ("^Compilation started at .*$" 0 'shadow t))))
+(with-eval-after-load 'grep
+  (font-lock-add-keywords
+   'grep-mode
+   '(("^-\\*- mode: grep;.*-\\*-$" 0 'shadow t)
+     ("^Grep started at .*$" 0 'shadow t))))
+
 ;; common prog-mode behaviors
 (add-hook 'prog-mode-hook #'visual-wrap-prefix-mode)
 ;; (add-hook 'prog-mode-hook #'flymake-mode) ; noise!
