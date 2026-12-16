@@ -40,7 +40,7 @@
   ;; Emacs 31+: sync cursor shape/color with `cursor-type' and the
   ;; `cursor' face, and set the terminal title from `frame-title-format'.
   ;; Read at terminal init, so they must be set before any tty frame.
-  (setopt xterm-update-cursor t
+  (setopt ; xterm-update-cursor t ; seems to slow down cursor movement
           xterm-set-window-title t))
 
 (defun +tui-unset-background ()
