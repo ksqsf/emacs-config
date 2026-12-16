@@ -8,6 +8,23 @@
 (setq frame-resize-pixelwise t)
 (setq frame-inhibit-implied-resize t)
 
+;; Frame title: "📄 init.el — 📁 .emacs.d"; ✏️ when there are unsaved
+;; changes, 📋 for buffers not visiting a file
+(defun +frame-title-dir ()
+  "Short name of `default-directory' for the frame title."
+  (let ((dir (abbreviate-file-name default-directory)))
+    (if (equal dir "~/") "~"
+      (file-name-nondirectory (directory-file-name dir)))))
+
+(setq frame-title-format
+      '((:eval (cond ((not buffer-file-name) "📋 ")
+                     ((buffer-modified-p) "✏️ ")
+                     (t "📄 ")))
+        "%b"
+        (:eval (let ((dir (+frame-title-dir)))
+                 (unless (string-empty-p dir) (concat " — 📁 " dir))))))
+(setq icon-title-format frame-title-format)
+
 ;; TUI prettification
 (unless (display-graphic-p)
   (when (version<= "31" emacs-version)
