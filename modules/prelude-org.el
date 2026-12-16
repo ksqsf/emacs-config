@@ -34,7 +34,9 @@
   ("l" +find-ledger-file "ledger" :exit t)
   ("o" +open-org-dir "open dir" :exit t)
   ("f" +find-org "find file" :exit t)
-  ("j" org-journal-new-entry "journal" :exit t))
+  ("j" org-journal-new-entry "journal" :exit t)
+  ("p" +org-new-project "new project" :exit t)
+  ("s" +org-project-set-status "project status" :exit t))
 (global-set-key (kbd "C-c o") 'hydra-org/body)
 (defun +open-org-dir ()
   "Open `org-directory' in a dired buffer."
@@ -333,12 +335,79 @@ They are in the view `C-c a r' instead of among the next actions.")
   (string-match-p +org-agenda-reading-files
                   (or (buffer-file-name (buffer-base-buffer)) "")))
 
+;; A project file has a status, in a line like "#+status: someday".
+;; Only active projects have next actions.
+(defconst +org-project-statuses '("active" "someday" "paused" "done")
+  "The statuses of a project.  The first is the default.")
+
+(defvar-local +org-project--keywords-cache nil
+  "The keywords of the project in this buffer, as (TICK . ALIST).")
+
+(defun +org-project--keyword (keyword)
+  "Return the value of KEYWORD, like \"STATUS\", in this project, or nil.
+They are cached, as the agenda asks for each entry."
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql (car +org-project--keywords-cache) tick)
+      (setq +org-project--keywords-cache
+            (cons tick (org-collect-keywords '("STATUS" "PRIORITY")))))
+    (cadr (assoc keyword (cdr +org-project--keywords-cache)))))
+
+(defun +org-project-status ()
+  "Return the status of the project in this buffer, or nil if none."
+  (when (member "project" org-file-tags)
+    (or (+org-project--keyword "STATUS") (car +org-project-statuses))))
+
+;; Projects with "#+priority: A" come first among the next actions, and
+;; those with C last.
+(defun +org-project-priority ()
+  "Return the priority of the project in this buffer, as a character."
+  (let ((priority (+org-project--keyword "PRIORITY")))
+    (if (and priority (string-match "\\`[A-Ca-c]" priority))
+        (upcase (aref priority 0))
+      ?B)))
+
+(defun +org-agenda--cmp-project (a b)
+  "Compare the agenda lines A and B by the priority of their projects.
+For `org-agenda-cmp-user-defined'."
+  (let ((pa (+org-agenda--line-project-priority a))
+        (pb (+org-agenda--line-project-priority b)))
+    (cond ((< pa pb) -1) ((> pa pb) 1))))
+
+(defun +org-agenda--line-project-priority (line)
+  "Return the priority of the project of the agenda LINE."
+  (let ((marker (get-text-property 0 'org-marker line)))
+    (if (and marker (marker-buffer marker))
+        (with-current-buffer (marker-buffer marker) (+org-project-priority))
+      ?B)))
+
+;; The inbox has what is not clarified yet.  Clarifying it moves it to
+;; "* Tasks" of this file, of a project, or elsewhere.
+(defvar +org-inbox-file "~/org/Todo.org"
+  "The file whose heading \"* Inbox\" is the inbox.")
+
+(defun +org-inbox-p ()
+  "Return non-nil if the entry at point is in the inbox."
+  (and (equal (buffer-file-name (buffer-base-buffer))
+              (expand-file-name +org-inbox-file))
+       (equal (car (org-get-outline-path t)) "Inbox")))
+
 (defun +org-agenda--group ()
   "Return the group of the next action at point.
 It is one of `waiting', `focus' (in progress, or priority A),
-`reading', `project', or `single'.  What is being read is in focus."
-  (cond ((equal (org-get-todo-state) "WAIT") 'waiting)
+`reading', `project', `single', `backlog', or `blocked'.  What is being
+read is in focus.  In a project, only NEXT tasks are next actions; TODO
+tasks are its `backlog'.  A task is `blocked' while it has open subtasks
+or an earlier sibling under an ORDERED heading is open.  Neither
+`backlog' nor `blocked' is shown, nor what is in a project that is not
+active, which is `inactive'.  What is in the inbox is `inbox'."
+  (cond ((member (+org-project-status) '("someday" "paused" "done")) 'inactive)
+        ((+org-inbox-p) 'inbox)
+        ((member (org-get-todo-state) '("WAIT" "WAITING")) 'waiting)
         ((equal (org-get-todo-state) "DOING") 'focus)
+        ((org-entry-blocked-p) 'blocked)
+        ((and (equal (org-get-todo-state) "TODO")
+              (member "project" (org-get-tags)))
+         'backlog)
         ((+org-agenda--reading-p) 'reading)
         ((eq (org-element-property :priority (org-element-at-point)) ?A)
          'focus)
@@ -354,14 +423,213 @@ It is one of `waiting', `focus' (in progress, or priority A),
 HEADER is the header of the group.  The FIRST group starts the section."
   `(todo ""
          ((org-agenda-overriding-header
-           ,(concat (and first "\nNext Actions") (+org-agenda--subheader header)))
+           ,(concat (and first (propertize "\nNext Actions" '+org-agenda-if-empty
+                                           "Nothing to do: clarify the inbox, or pick a NEXT in a project."))
+                    (+org-agenda--subheader header)))
           (org-agenda-block-separator ,(and first ?─))
           ;; Scheduled tasks and near deadlines are in the schedule.
           (org-agenda-todo-ignore-scheduled 'all)
           (org-agenda-todo-ignore-deadlines 'near)
+          ;; Projects by their priority, keeping the order of files.
+          (org-agenda-cmp-user-defined #'+org-agenda--cmp-project)
+          (org-agenda-sorting-strategy '(user-defined-up priority-down category-keep))
           (org-agenda-skip-function
            '(+org-agenda--skip-unless
              (lambda () (eq (+org-agenda--group) ',group)))))))
+
+;; The weekly review starts with what was done in the last week, by
+;; project: the titles of what was done, and how much was cancelled.
+(defconst +org-review-done-max 8
+  "How many titles of what was done to show for each file at most.")
+
+(defun +org-review--header (text)
+  "Insert TEXT as the header of a block of the review, at the end."
+  (goto-char (point-max))
+  (unless (bobp)
+    (insert "\n" (make-string (window-max-chars-per-line) ?─) "\n\n"))
+  (insert (propertize (concat text "\n") 'face 'org-agenda-structure)))
+
+(defun +org-review--file-title (file)
+  "Return the title of FILE, which is the current buffer."
+  (or (cadr (assoc "TITLE" (org-collect-keywords '("TITLE"))))
+      (+org-agenda--denote-title (file-name-nondirectory file))
+      (file-name-base file)))
+
+(defun +org-review--closed-recently-p (since)
+  "Return non-nil if the entry at point is done, and was closed after SINCE."
+  (and (org-entry-is-done-p)
+       (when-let* ((closed (org-entry-get nil "CLOSED")))
+         (time-less-p since (org-time-string-to-time closed)))))
+
+(defun +org-review--done (file since)
+  "Return what was done in FILE after SINCE, or nil if nothing.
+It is a list (TITLE MARKER DONE CANCELLED), where DONE is a list of
+\(HEADING . MARKER) for the entries that were done, outermost only, and
+CANCELLED the number of those that were cancelled."
+  (with-current-buffer (org-get-agenda-file-buffer file)
+    (org-with-wide-buffer
+     (let ((done nil) (cancelled 0))
+       (org-map-entries
+        (lambda ()
+          (when (and (+org-review--closed-recently-p since)
+                     ;; Within something done that week, it is part of it.
+                     (not (save-excursion
+                            (catch 'found
+                              (while (org-up-heading-safe)
+                                (when (+org-review--closed-recently-p since)
+                                  (throw 'found t)))))))
+            (if (member (org-get-todo-state) '("CANCELLED" "CNCL"))
+                (cl-incf cancelled)
+              (push (cons (org-link-display-format (org-get-heading t t t t))
+                          (point-marker))
+                    done))))
+        nil 'file)
+       (when (or done (> cancelled 0))
+         (list (+org-review--file-title file) (copy-marker (point-min))
+               (nreverse done) cancelled))))))
+
+(defun +org-review-done (&rest _)
+  "Insert what was done in the last 7 days, by file.
+For a block of `org-agenda-custom-commands'."
+  (let* ((inhibit-read-only t)
+         (since (time-subtract nil (days-to-time 7)))
+         (files (sort (delq nil (mapcar (lambda (file) (+org-review--done file since))
+                                        (org-agenda-files nil 'ifmode)))
+                      (lambda (a b) (> (length (nth 2 a)) (length (nth 2 b)))))))
+    (+org-review--header "Done in the last 7 days")
+    (unless files
+      (insert (propertize "  Nothing.\n" 'face 'shadow)))
+    (pcase-dolist (`(,title ,marker ,done ,cancelled) files)
+      (insert (propertize
+               (concat "  " (propertize title 'face 'bold) "  "
+                       (propertize
+                        (string-join
+                         (delq nil (list (and done (format "%d done" (length done)))
+                                         (and (> cancelled 0)
+                                              (format "%d cancelled" cancelled))))
+                         " · ")
+                        'face 'shadow))
+               'org-marker marker)
+              "\n")
+      (dolist (entry (take +org-review-done-max done))
+        (insert (propertize (concat "      " (car entry)) 'org-marker (cdr entry))
+                "\n"))
+      (when (> (length done) +org-review-done-max)
+        (insert (propertize (format "      … and %d more\n"
+                                    (- (length done) +org-review-done-max))
+                            'face 'shadow))))))
+
+;; The weekly review lists each project with what it has to do next,
+;; so that one without a next action, which is not in the agenda, is
+;; noticed.
+(defconst +org-review-stale-days 14
+  "A project with nothing done for longer than this many days is stale.")
+
+(defun +org-review--project (file)
+  "Return a plist describing the project in FILE, or nil if it is none."
+  (with-current-buffer (org-get-agenda-file-buffer file)
+    (when (member "project" org-file-tags)
+      (org-with-wide-buffer
+       (let ((open 0) (next 0) (wait 0) last)
+         (org-map-entries
+          (lambda ()
+            (let ((state (org-get-todo-state)))
+              (cond ((org-entry-is-done-p)
+                     (when-let* ((closed (org-entry-get nil "CLOSED")))
+                       (let ((time (org-time-string-to-time closed)))
+                         (when (or (null last) (time-less-p last time))
+                           (setq last time)))))
+                    (state
+                     (cl-incf open)
+                     (cond ((member state '("WAIT" "WAITING")) (cl-incf wait))
+                           ((and (member state '("NEXT" "DOING"))
+                                 (not (org-entry-blocked-p)))
+                            (cl-incf next)))))))
+          nil 'file)
+         (list :title (+org-review--file-title file)
+               :status (+org-project-status)
+               :marker (copy-marker (point-min))
+               :open open :next next :wait wait
+               ;; Without anything done, since it was created.
+               :done (and last t)
+               :age (when-let* ((time (or last (+org-review--created file))))
+                      (floor (/ (float-time (time-subtract nil time)) 86400)))))))))
+
+(defun +org-review--created (file)
+  "Return when FILE was created, from its Denote identifier, or nil."
+  (when (string-match "\\`[0-9]\\{8\\}T[0-9]\\{6\\}" (file-name-nondirectory file))
+    (encode-time (iso8601-parse (match-string 0 (file-name-nondirectory file))))))
+
+(defun +org-review--rank (project)
+  "Return how urgently PROJECT needs attention, lowest first."
+  (let ((age (plist-get project :age)))
+    (cond ((zerop (+ (plist-get project :next) (plist-get project :wait))) 0)
+          ((or (null age) (> age +org-review-stale-days)) 1)
+          (t 2))))
+
+(defun +org-review-projects (&rest _)
+  "Insert the projects for the weekly review.
+For a block of `org-agenda-custom-commands'.  Those that are not active
+are only listed, at the end.  A project is stuck without
+an unblocked NEXT or DOING task, or a WAIT one, and stale if nothing was
+done in it for `+org-review-stale-days' days."
+  (let ((inhibit-read-only t)
+        (projects (sort (delq nil (mapcar #'+org-review--project
+                                          (org-agenda-files nil 'ifmode)))
+                        (lambda (a b)
+                          (let ((ra (+org-review--rank a)) (rb (+org-review--rank b)))
+                            (if (/= ra rb) (< ra rb)
+                              (> (or (plist-get a :age) most-positive-fixnum)
+                                 (or (plist-get b :age) most-positive-fixnum))))))))
+    (+org-review--header "Projects")
+    (dolist (project (seq-filter (lambda (p) (equal (plist-get p :status) "active"))
+                                 projects))
+      (let* ((rank (+org-review--rank project))
+             (age (plist-get project :age))
+             (line
+              (concat
+               "  "
+               (+org-agenda--pad (plist-get project :title) 28) " "
+               (propertize (+org-agenda--pad (pcase rank (0 "STUCK") (1 "stale") (_ "")) 6)
+                           'face (pcase rank (0 'error) (1 'warning) (_ 'default)))
+               " "
+               (propertize (format "%2d next  %2d wait  %3d backlog"
+                                   (plist-get project :next) (plist-get project :wait)
+                                   (- (plist-get project :open) (plist-get project :next)
+                                      (plist-get project :wait)))
+                           'face 'shadow)
+               "   "
+               (propertize (cond ((null age) "nothing done")
+                                 ((plist-get project :done) (format "last done %dd ago" age))
+                                 (t (format "created %dd ago" age)))
+                           'face (if (eq rank 1) 'warning 'shadow)))))
+        (insert (propertize line
+                            'org-marker (plist-get project :marker)
+                            'help-echo "RET: open the project")
+                "\n")))
+    ;; The others, to decide whether to start them again, or archive them.
+    (when-let* ((others (seq-remove (lambda (p) (equal (plist-get p :status) "active"))
+                                    projects)))
+      (insert (propertize "\n  NOT ACTIVE\n" 'face '(:inherit shadow :weight bold)))
+      (dolist (project (sort others :key (lambda (p) (plist-get p :status))))
+        (insert (propertize
+                 (concat "  " (+org-agenda--pad (plist-get project :title) 28) " "
+                         (propertize (plist-get project :status) 'face 'shadow))
+                 'org-marker (plist-get project :marker)
+                 'help-echo "RET: open the project")
+                "\n")))))
+
+(defconst +org-agenda-inbox-block
+  `(todo ""
+         ((org-agenda-overriding-header
+           ,(propertize "\nInbox\n" '+org-agenda-if-empty 'hide))
+          (org-agenda-block-separator ?─)
+          ;; All of it, until clarified.
+          (org-agenda-todo-ignore-scheduled nil)
+          (org-agenda-todo-ignore-deadlines nil)
+          (org-agenda-skip-function
+           '(+org-agenda--skip-unless (lambda () (eq (+org-agenda--group) 'inbox))))))
+  "A block of the agenda with what is to be clarified in the inbox.")
 
 (setq org-agenda-custom-commands
       `(("n" "Today and next actions"
@@ -376,15 +644,36 @@ HEADER is the header of the group.  The FIRST group starts the section."
                    (org-deadline-past-days 0)
                    (org-habit-scheduled-past-days 10000)))
           (todo ""
-                ((org-agenda-overriding-header "\nOverdue & Missed\n")
+                ((org-agenda-overriding-header
+                  ,(propertize "\nOverdue & Missed\n" '+org-agenda-if-empty 'hide))
                  (org-agenda-block-separator ?─)
                  (org-agenda-skip-function
                   '(+org-agenda--skip-unless
                     (lambda () (and (not (org-is-habit-p)) (+org-agenda--overdue)))))))
+          ,+org-agenda-inbox-block
           ,(+org-agenda--next-actions 'focus "Focus (#A, DOING)" t)
           ,(+org-agenda--next-actions 'waiting "Waiting")
           ,(+org-agenda--next-actions 'project "Projects")
           ,(+org-agenda--next-actions 'single "Single actions")))
+        ;; Once a week: are all projects moving, whom to ask about what, and
+        ;; what is coming.
+        ("w" "Weekly review"
+         ((+org-review-done "")
+          ,+org-agenda-inbox-block
+          (+org-review-projects "")
+          (todo "WAIT|WAITING"
+                ((org-agenda-overriding-header "\nWaiting (all)\n")
+                 (org-agenda-block-separator ?─)
+                 ;; Also those that are followed up later.
+                 (org-agenda-todo-ignore-scheduled nil)))
+          (agenda ""
+                  ((org-agenda-overriding-header "\nNext 14 days")
+                   (org-agenda-block-separator ?─)
+                   (org-agenda-start-day "+1d")
+                   (org-agenda-span 14)
+                   (org-agenda-start-on-weekday nil)
+                   (org-habit-show-habits nil)
+                   (org-deadline-warning-days 0)))))
         ;; Things to read are not next actions, so they have a view of
         ;; their own.
         ("r" "To read"
@@ -445,6 +734,66 @@ Org calls this for the whole agenda, and for single lines that changed."
                   (apply #'propertize "\n" (text-properties-at (1- (point))))))))
         (forward-line 1)))))
 (add-hook 'org-agenda-finalize-hook #'+org-agenda-prettify)
+
+(defun +org-agenda--empty-after-p (&optional block)
+  "Return non-nil if no entry follows the current line before the next
+header, or with BLOCK, before the next separator."
+  (save-excursion
+    (forward-line 1)
+    (catch 'done
+      (while (not (eobp))
+        (cond ((org-get-at-bol 'org-hd-marker) (throw 'done nil))
+              ((looking-at-p "─") (throw 'done t))
+              ((and (not block) (not (looking-at-p "[ \t]*$"))) (throw 'done t)))
+        (forward-line 1))
+      t)))
+
+(defun +org-agenda-hide-empty ()
+  "Remove the groups of next actions that are empty, then say so under
+the headers of empty blocks that have the property `+org-agenda-if-empty'.
+If its value is `hide', remove the block instead, with its separator."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (if (and (get-text-property (point) '+org-agenda-subheader)
+                 (not (looking-at-p "[ \t]*$"))
+                 (+org-agenda--empty-after-p))
+            ;; With the empty line after it, which is before the next.
+            (delete-region (point) (progn (forward-line 1)
+                                          (when (looking-at-p "[ \t]*$")
+                                            (forward-line 1))
+                                          (point)))
+          (forward-line 1)))
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((message (get-text-property (point) '+org-agenda-if-empty)))
+          (forward-line 1)
+          (when (and message
+                     (save-excursion (forward-line -1)
+                                     (and (not (looking-at-p "[ \t]*$"))
+                                          (+org-agenda--empty-after-p t))))
+            (remove-text-properties (line-beginning-position 0) (line-end-position 0)
+                                    '(+org-agenda-if-empty nil))
+            (if (eq message 'hide)
+                (+org-agenda--delete-block)
+              (when (looking-at-p "[ \t]*$") (forward-line 1))
+              (insert (propertize (concat "  " message "\n") 'face 'shadow)))))))))
+
+(defun +org-agenda--delete-block ()
+  "Delete the block whose header is on the line before point.
+Its separator before it goes too, or the one after it if it is first."
+  (let* ((header (line-beginning-position 0))
+         (before (save-excursion
+                   (goto-char header)
+                   (and (re-search-backward "^─" nil t) (point))))
+         (after (save-excursion
+                  (if (re-search-forward "^─" nil t)
+                      (if before (line-beginning-position) (line-beginning-position 2))
+                    (point-max)))))
+    (delete-region (or before header) after)
+    (goto-char (or before header))))
+(add-hook 'org-agenda-finalize-hook #'+org-agenda-hide-empty 90)
 
 (defun +org-agenda--rule (width)
   "Return a line WIDTH columns wide."
@@ -681,13 +1030,34 @@ a habit, also insert its consistency graph under the title."
       (insert line)
       (org-table-next-row))))
 
-;; WAIT is for what someone else has to do first; Org asks for a note
-;; saying what.  CANCELLED is done, but struck through.
+;; In a project, TODO is the backlog and NEXT the next action; elsewhere
+;; both are next actions.  WAIT is for what someone else has to do
+;; first; Org asks for a note saying what.  CANCELLED is done, but struck through.
 (setq org-todo-keywords
-      '((sequence "TODO(t)" "DOING(d)" "WAIT(w@)" "|" "DONE(D)" "CANCELLED(c@)"))
+      '((sequence "TODO(t)" "NEXT(n)" "DOING(d)" "WAIT(w@)" "|" "DONE(D)" "CANCELLED(c@)"))
       org-todo-keyword-faces
       '(("DOING" . (:inherit (bold font-lock-function-name-face)))
         ("WAIT" . (:inherit (bold warning)))))
+
+;; A task with open subtasks, or after an open sibling under a heading
+;; with the property ORDERED (`C-c C-x o'), is blocked: it cannot be
+;; done, and is not among the next actions.  C-u C-u C-u C-c C-t forces
+;; it.  `setopt', as the option's setter installs the blocker.
+(with-eval-after-load 'org
+  (setopt org-enforce-todo-dependencies t))
+
+;; What is waited for is followed up in a week, unless rescheduled.
+;; It is then in the schedule, so not among the next actions until then.
+(defun +org-wait-follow-up ()
+  "Schedule a task that starts waiting for a week later, and unschedule it
+when it stops.  For `org-after-todo-state-change-hook'."
+  (let ((waiting '("WAIT" "WAITING")))
+    (cond ((and (member org-state waiting) (not (member org-last-state waiting)))
+           (org-schedule nil "+1w"))
+          ((and (member org-last-state waiting) (not (member org-state waiting))
+                (org-get-scheduled-time (point)))
+           (org-schedule '(4))))))
+(add-hook 'org-after-todo-state-change-hook #'+org-wait-follow-up)
 
 ;; Record when tasks are done, and the notes and repeats of habits, in a
 ;; drawer.  `org-habit' reads the consistency graph from it.
@@ -729,19 +1099,124 @@ a habit, also insert its consistency graph under the title."
       (lambda () (and (looking-at org-outline-regexp) (looking-back "^\\**"))))
 
 
+;; Projects.  A project is a file with the tag "project"; its tasks are
+;; under the heading "* Tasks", created when needed.
+(defun +org-project-files ()
+  "Return the project files among the agenda files."
+  (seq-filter (lambda (file)
+                (with-current-buffer (org-get-agenda-file-buffer file)
+                  (member "project" org-file-tags)))
+              (org-agenda-files nil 'ifmode)))
+
+(defun +org-read-project (prompt &optional single)
+  "Read a project with PROMPT, by its title, and return its file.
+If SINGLE, \"Single actions\" can also be read, for `+org-inbox-file'."
+  (let ((projects (append
+                   (and single `(("Single actions" . ,(expand-file-name +org-inbox-file))))
+                   (mapcar (lambda (file)
+                             (with-current-buffer (org-get-agenda-file-buffer file)
+                               (cons (+org-review--file-title file) file)))
+                           (+org-project-files)))))
+    (cdr (assoc (completing-read prompt projects nil t) projects))))
+
+(defun +org-project--tasks ()
+  "Go to the heading \"* Tasks\" of the current buffer, and return point.
+Create it at the end if there is none."
+  (widen)
+  (goto-char (point-min))
+  (if (re-search-forward "^\\* +Tasks\\(?:[ \t]+:.*:\\)?[ \t]*$" nil t)
+      (beginning-of-line)
+    (goto-char (point-max))
+    (unless (bolp) (insert "\n"))
+    (insert "\n* Tasks")
+    (beginning-of-line))
+  (point))
+
+(defun +org-capture-project-target ()
+  "Visit the \"* Tasks\" heading of a project that is read.
+For `org-capture-templates'."
+  (set-buffer (org-capture-target-buffer (+org-read-project "Project: ")))
+  (+org-project--tasks))
+
+(defun +org-refile-to-tasks (&optional any)
+  "Refile the entry at point, or in the agenda, to the tasks of a project,
+or to the single actions under \"* Tasks\" of `+org-inbox-file'.
+With ANY, interactively a prefix argument, refile to any heading as Org
+does."
+  (interactive "P")
+  (if any
+      (let ((current-prefix-arg nil))
+        (call-interactively (if (derived-mode-p 'org-agenda-mode)
+                                #'org-agenda-refile
+                              #'org-refile)))
+    (let* ((file (+org-read-project "Refile to: " t))
+           (pos (with-current-buffer (org-get-agenda-file-buffer file)
+                  (save-excursion (save-restriction (+org-project--tasks)))))
+           (rfloc (list "Tasks" file nil pos)))
+      (if (derived-mode-p 'org-agenda-mode)
+          (org-agenda-refile nil rfloc)
+        (org-refile nil nil rfloc)))))
+
+;; It replaces Org's refile, which is still there with a prefix argument.
+(with-eval-after-load 'org
+  (keymap-set org-mode-map "C-c C-w" #'+org-refile-to-tasks))
+(with-eval-after-load 'org-agenda
+  (keymap-set org-agenda-mode-map "C-c C-w" #'+org-refile-to-tasks))
+
+(defun +org-new-project (title)
+  "Create a project with TITLE, and start writing its first next action."
+  (interactive "sProject title: ")
+  (let ((denote-templates '((project . "#+startup: show2levels\n\n* Tasks\n** NEXT \n")))
+        ;; It would be used instead of the directory given.
+        (denote-use-directory (expand-file-name "Projects" org-directory)))
+    (denote title '("project") 'org denote-use-directory nil 'project))
+  (goto-char (point-max))
+  (re-search-backward "^\\*\\* NEXT")
+  (delete-region (match-end 0) (line-end-position))
+  (goto-char (match-end 0))
+  (insert " "))
+
+(defun +org-project-set-status (status)
+  "Set the status of the project at point, or on the agenda line, to STATUS.
+When it is done, offer to move it to Projects/Archive, out of the agenda."
+  (interactive
+   (list (completing-read "Status: " +org-project-statuses nil t)))
+  (let ((marker (and (derived-mode-p 'org-agenda-mode)
+                     (or (org-get-at-bol 'org-marker) (user-error "No project here")))))
+    (with-current-buffer (if marker (marker-buffer marker) (current-buffer))
+      (unless (member "project" org-file-tags)
+        (user-error "Not a project"))
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (if (re-search-forward "^#\\+status:.*$" nil t)
+           (replace-match (concat "#+status: " status) t t)
+         ;; After the keywords at the top.
+         (while (looking-at "^\\(?:#\\+\\|:\\)") (forward-line 1))
+         (insert "#+status: " status "\n")))
+      (save-buffer)
+      (when (and (equal status "done")
+                 (y-or-n-p "Move the project to Projects/Archive? "))
+        (let ((dir (expand-file-name "Projects/Archive" org-directory)))
+          (make-directory dir t)
+          (rename-file buffer-file-name (file-name-as-directory dir))
+          (set-visited-file-name (expand-file-name (file-name-nondirectory buffer-file-name) dir) t t)))))
+  (when (derived-mode-p 'org-agenda-mode)
+    (org-agenda-redo)))
+
 ;; Capture templates
 (setq org-capture-templates
       '(("t" "Task" entry
          (file+headline "~/org/Todo.org" "Inbox")
-         "* TODO %?
-SCHEDULED: %t")
+         "* TODO %?")
         ("l" "Task about what is at point" entry
          (file+headline "~/org/Todo.org" "Inbox")
          "* TODO %?
-SCHEDULED: %t
 %a")
         ("r" "Read later" entry
          (file+headline +org-read-file "Inbox")
+         "* TODO %?")
+        ("p" "Task in a project" entry
+         (function +org-capture-project-target)
          "* TODO %?")
         ("a" "ABC episode" entry
          (file+olp+datetree "~/org/abc.org")
