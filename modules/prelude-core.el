@@ -27,7 +27,7 @@
       mouse-drag-mode-line-buffer t)
 
 ;; Repeat
-(repeat-mode t)
+; (repeat-mode t)
 
 ;; Open read-only files in view-mode
 (setq view-read-only t)
