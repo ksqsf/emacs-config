@@ -17,14 +17,31 @@
                             (make-glyph-code ?… 'shadow))
     (set-display-table-slot standard-display-table 'wrap
                             (make-glyph-code ?↩ 'shadow))
-    (set-display-table-slot standard-display-table
-                            'box-down-right (make-glyph-code #x256d))
-    (set-display-table-slot standard-display-table
-                            'box-down-left (make-glyph-code #x256e))
-    (set-display-table-slot standard-display-table
-                            'box-up-right (make-glyph-code #x2570))
-    (set-display-table-slot standard-display-table
-                            'box-up-left (make-glyph-code #x256f))))
+    ;; `...' of outline/hideshow folds, matching `org-ellipsis'
+    (set-display-table-slot standard-display-table 'selective-display
+                            (vconcat (mapcar (lambda (c) (make-glyph-code c 'shadow))
+                                             " ⋯")))
+    ;; Dim the \ of octal escapes and the ^ of control chars
+    (set-display-table-slot standard-display-table 'escape
+                            (make-glyph-code ?\\ 'shadow))
+    (set-display-table-slot standard-display-table 'control
+                            (make-glyph-code ?^ 'shadow))
+    ;; Child frame borders (corfu, tty-tip, posframe): rounded, thin,
+    ;; and dimmed like window separators
+    (pcase-dolist (`(,slot . ,char) '((box-vertical   . ?│)
+                                      (box-horizontal . ?─)
+                                      (box-down-right . ?╭)
+                                      (box-down-left  . ?╮)
+                                      (box-up-right   . ?╰)
+                                      (box-up-left    . ?╯)))
+      (set-display-table-slot standard-display-table slot
+                              (make-glyph-code char 'vertical-border))))
+  (setq-default display-fill-column-indicator-character ?┊)
+  ;; Emacs 31+: sync cursor shape/color with `cursor-type' and the
+  ;; `cursor' face, and set the terminal title from `frame-title-format'.
+  ;; Read at terminal init, so they must be set before any tty frame.
+  (setopt xterm-update-cursor t
+          xterm-set-window-title t))
 
 (defun +tui-unset-background ()
   "Remove the background color from the default face in TUI."
