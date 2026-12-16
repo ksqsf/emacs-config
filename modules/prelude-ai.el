@@ -154,15 +154,37 @@
 ;; Agentic coding stuff
 ;;
 
+(defun +with-editor-maybe-enable ()
+  "Enable `with-editor-mode' in emacsclient buffers.
+emacsclient does not pass its environment to the server, so
+with-editor cannot tell which clients it launched and never enables
+the mode for them itself.  Enable it for fresh client buffers, giving
+C-c C-c to finish and C-c C-k to cancel."
+  ;; Only buffers the server created: those are killed when done.
+  ;; `with-editor-mode' is permanent-local and cannot be turned off
+  ;; cleanly (disabling it re-adds its kill-buffer guard), and on a
+  ;; buffer that outlives its client, cancel deletes the file.
+  (when (and server-buffer-clients
+             (not server-existing-buffer)
+             server-kill-new-buffers
+             (require 'with-editor nil t)
+             (not with-editor-mode))
+    (with-editor-mode 1)))
+
+(add-hook 'server-switch-hook #'+with-editor-maybe-enable)
+
 (defun +ai-terminal (command resume-arg arg)
   "Open COMMAND in a project terminal that closes on exit.
 ARG is the raw prefix: C-u starts fresh; C-u C-u adds RESUME-ARG."
   (require 'ghostel)
+  (require 'with-editor)
   (let* ((project (project-current t))
          (default-directory (project-root project))
          (ghostel-buffer-name (format "*%s-%s*" (project-name project) command))
          (ghostel-shell (if (equal arg '(16)) "/bin/sh" command))
-         (ghostel-environment (cons "EDITOR=emacsclient" ghostel-environment))
+         ;; Let with-editor export $EDITOR (emacsclient + socket).
+         (ghostel-pre-spawn-hook (append ghostel-pre-spawn-hook
+                                         '(with-editor-export-editor)))
          ;; Emacs may carry proxy vars (see `proxy'); agents should
          ;; see the same network as a plain shell.
          (process-environment
