@@ -535,6 +535,43 @@ END is the end of the line."
 (setq org-habit-preceding-days 21
       org-habit-following-days 7)
 
+(defvar +org-habit-face-sources
+  '((clear . font-lock-function-name-face) (ready . success)
+    (alert . warning) (overdue . error))
+  "The faces whose foregrounds color each state of the habit graph.")
+
+(defun +org-habit--mix (color amount)
+  "Return COLOR mixed with the background, keeping AMOUNT of COLOR."
+  (require 'color)
+  (let* ((bg (face-attribute 'default :background nil t))
+         (bg (or (and (stringp bg) (color-name-to-rgb bg))
+                 ;; A terminal with its own background: guess from the mode.
+                 (if (eq (frame-parameter nil 'background-mode) 'light)
+                     '(1.0 1.0 1.0)
+                   '(0.12 0.12 0.18))))
+         (fg (color-name-to-rgb color)))
+    (when fg
+      (apply #'color-rgb-to-hex
+             (append (cl-mapcar (lambda (a b) (+ (* amount a) (* (- 1 amount) b)))
+                                fg bg)
+                     '(2))))))
+
+(defun +org-habit-set-faces (&rest _)
+  "Color the habit graph from the theme: muted days past, fainter days ahead."
+  (when (featurep 'org-habit)
+    (pcase-dolist (`(,state . ,source) +org-habit-face-sources)
+      (let ((color (face-attribute source :foreground nil t)))
+        (when (stringp color)
+          (pcase-dolist (`(,suffix . ,amount) '(("" . 0.45) ("-future" . 0.18)))
+            (when-let* ((mixed (+org-habit--mix color amount)))
+              (set-face-attribute
+               (intern (format "org-habit-%s%s-face" state suffix)) nil
+               :background mixed :foreground color))))))))
+
+(with-eval-after-load 'org-habit
+  (+org-habit-set-faces))
+(add-hook 'enable-theme-functions #'+org-habit-set-faces)
+
 (defun +org-agenda--habit-graph ()
   "Return the consistency graph of the habit at point, or nil."
   (when-let* ((habit (org-get-at-bol 'org-habit-p)))
@@ -696,10 +733,13 @@ a habit, also insert its consistency graph under the title."
 (setq org-capture-templates
       '(("t" "Task" entry
          (file+headline "~/org/Todo.org" "Inbox")
-         "* TODO %?")
+         "* TODO %?
+SCHEDULED: %t")
         ("l" "Task about what is at point" entry
          (file+headline "~/org/Todo.org" "Inbox")
-         "* TODO %?\n%a")
+         "* TODO %?
+SCHEDULED: %t
+%a")
         ("r" "Read later" entry
          (file+headline +org-read-file "Inbox")
          "* TODO %?")
