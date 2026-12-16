@@ -162,7 +162,13 @@ ARG is the raw prefix: C-u starts fresh; C-u C-u adds RESUME-ARG."
          (default-directory (project-root project))
          (ghostel-buffer-name (format "*%s-%s*" (project-name project) command))
          (ghostel-shell (if (equal arg '(16)) "/bin/sh" command))
-         (ghostel-environment (cons "EDITOR=emacsclient" ghostel-environment)))
+         (ghostel-environment (cons "EDITOR=emacsclient" ghostel-environment))
+         ;; Emacs may carry proxy vars (see `proxy'); agents should
+         ;; see the same network as a plain shell.
+         (process-environment
+          (append '("http_proxy" "https_proxy" "all_proxy"
+                    "HTTP_PROXY" "HTTPS_PROXY" "ALL_PROXY")
+                  process-environment)))
     (with-current-buffer (ghostel arg)
       (setq-local ghostel-kill-buffer-on-exit t
                   ghostel-set-title-function nil)
@@ -180,6 +186,12 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
 With C-u, start a new session; with C-u C-u, pick a session to resume."
   (interactive "P")
   (+ai-terminal "claude" "resume" arg))
+
+(defun vibe-config ()
+  "Start a new Claude Code session in `user-emacs-directory'."
+  (interactive)
+  (let ((default-directory user-emacs-directory))
+    (+claude '(4))))
 
 (defun +pi (&optional arg)
   "Switch to this project's Pi buffer, or start one.
