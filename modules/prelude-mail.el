@@ -100,15 +100,146 @@
               ("<tab>" . nil)))
   :config
   (require 'gnus-topic)
-  ;;          indentation ------------.
-  ;;  #      process mark ----------. |
-  ;;                level --------. | |
-  ;;           subscribed ------. | | |
-  ;;  %          new mail ----. | | | |
-  ;;  *   marked articles --. | | | | |
-  ;;                        | | | | | |  Ticked    New     Unread  open-status Group
-  (setq gnus-group-line-format "%M%m%S%L%p%P %1(%7i%) %3(%7U%) %3(%7y%) %4(%B%-45G%) %d\n")
+  ;; A tree like the server buffer: a dot and the group name under its
+  ;; topic, then unread and ticked articles and the age of the last visit.
+  (setq gnus-group-line-format "%p%P%uI%*%(%uN%)%uR\n")
+  ;; Topics: a fold arrow, the name, and the unread count in the same column.
+  (add-to-list 'gnus-topic-line-format-alist
+               '(?T (+gnus-topic-label name visible indentation
+                                       total-number-of-articles)
+                    ?s))
+  (setq gnus-topic-line-format "%T\n")
   (setq gnus-group-sort-function '(gnus-group-sort-by-level gnus-group-sort-by-alphabet)))
+
+;; Group buffer lines
+
+(defface +gnus-topic '((t :inherit (bold font-lock-keyword-face)))
+  "Face for topic names in the group buffer."
+  :group 'faces)
+
+(defface +gnus-group-unread '((t :inherit bold))
+  "Face for groups with unread articles in the group buffer."
+  :group 'faces)
+
+(defvar +gnus-group-name-width 48
+  "Column at which group and topic names end in the group buffer.")
+
+(defvar gnus-tmp-group)
+(defvar gnus-tmp-marked)
+(defvar gnus-tmp-number-of-unread)
+(defvar gnus-tmp-qualified-group)
+(defvar gnus-group-indentation)
+
+(defun +gnus-unread (n)
+  "Return the unread count N as a number, or nil when it is unknown."
+  (cond ((numberp n) n)
+        ((and (stringp n) (string-match-p "\\`[0-9]+\\'" n))
+         (string-to-number n))))
+
+(defun +gnus-pad (string width face)
+  "Return STRING in FACE, truncated or padded to WIDTH columns."
+  (propertize (truncate-string-to-width string (max 8 width) 0 ?\s "…")
+              'face face))
+
+(defun gnus-user-format-function-I (_)
+  "Return the dot of the group: filled when it has unread articles."
+  (let ((n (+gnus-unread gnus-tmp-number-of-unread)))
+    (concat "  "
+            (cond ((null n) (propertize "·" 'face 'shadow))
+                  ((> n 0) (propertize "●" 'face 'font-lock-keyword-face))
+                  (t (propertize "○" 'face 'shadow)))
+            " ")))
+
+(defun gnus-user-format-function-N (_)
+  "Return the group name, bold when it has unread articles."
+  (let ((n (+gnus-unread gnus-tmp-number-of-unread)))
+    (+gnus-pad gnus-tmp-qualified-group
+               (- +gnus-group-name-width 4 (string-width gnus-group-indentation))
+               (cond ((null n) 'shadow)
+                     ((> n 0) '+gnus-group-unread)
+                     (t 'default)))))
+
+(defun +gnus-age (time)
+  "Return how long ago TIME was, briefly."
+  (let ((s (float-time (time-subtract nil time))))
+    (cond ((< s 3600) (format "%dm" (max 1 (/ s 60))))
+          ((< s 86400) (format "%dh" (/ s 3600)))
+          ((< s (* 86400 60)) (format "%dd" (/ s 86400)))
+          ((< s (* 86400 365)) (format "%dmo" (/ s (* 86400 30))))
+          (t (format "%dy" (/ s (* 86400 365)))))))
+
+(defun +gnus-count-column (n face)
+  "Return the count N right-aligned in FACE, blank unless positive."
+  (if (and n (> n 0))
+      (propertize (format "%6d" n) 'face face)
+    "      "))
+
+(defun gnus-user-format-function-R (_)
+  "Return the unread and ticked articles and the age of the last visit."
+  (let ((ticked (range-length (cdr (assq 'tick gnus-tmp-marked))))
+        (time (gnus-group-timestamp gnus-tmp-group)))
+    (concat (+gnus-count-column (+gnus-unread gnus-tmp-number-of-unread)
+                                '+gnus-group-unread)
+            (if (> ticked 0)
+                (propertize (format "%5s" (format "★%d" ticked))
+                            'face 'font-lock-warning-face)
+              "     ")
+            (propertize (format "%6s" (if time (+gnus-age time) ""))
+                        'face 'shadow))))
+
+(defun +gnus-topic-label (name visible indentation unread)
+  "Return the line of topic NAME at INDENTATION with UNREAD articles.
+VISIBLE is the empty string when the topic is not collapsed.
+Every topic but the root one shows a blank line above it.  This is a
+display property, as Gnus counts on its lines."
+  (concat (if (equal indentation "") " " (propertize " " 'display "\n "))
+          indentation
+          (propertize (if (equal visible "") "▾ " "▸ ") 'face 'shadow)
+          (+gnus-pad name (- +gnus-group-name-width 2 (string-width indentation))
+                     '+gnus-topic)
+          (+gnus-count-column unread 'shadow)))
+
+;; Server buffer lines: a status dot, the server, its backend and flags.
+;; The text uses `font-lock-face', as the buffer is fontified.
+
+(defvar gnus-tmp-how)
+(defvar gnus-tmp-name)
+(defvar gnus-tmp-where)
+(defvar gnus-tmp-status)
+(defvar gnus-tmp-agent)
+(defvar gnus-tmp-cloud)
+
+(defun +gnus-server-status ()
+  "Return a dot for the status of the server."
+  (pcase gnus-tmp-status
+    ("(opened)" (propertize "●" 'font-lock-face 'success))
+    ("(closed)" (propertize "○" 'font-lock-face 'shadow))
+    ("(offline)" (propertize "◌" 'font-lock-face 'warning))
+    (_ (propertize "✕" 'font-lock-face 'error))))
+
+(defun +gnus-server-label ()
+  "Return the name, backend, status and flags of the server."
+  (let* ((where (if (equal gnus-tmp-where "") nil gnus-tmp-where))
+         (name (if (string-suffix-p ":" gnus-tmp-name) nil gnus-tmp-name))
+         (shown (or where name "default"))
+         (flags (string-join
+                 (delq nil
+                       (list (unless (equal gnus-tmp-status "(opened)")
+                               (string-trim gnus-tmp-status "(" ")"))
+                             (and (not (equal gnus-tmp-agent "")) "agent")
+                             (and (not (equal gnus-tmp-cloud "")) "cloud")))
+                 " · ")))
+    (concat (propertize (truncate-string-to-width shown 32 0 ?\s "…")
+                        'font-lock-face (if (or where name) 'bold 'shadow))
+            "  "
+            (propertize (format "%-10s" gnus-tmp-how)
+                        'font-lock-face 'font-lock-type-face)
+            (propertize flags 'font-lock-face 'shadow))))
+
+(with-eval-after-load 'gnus-srvr
+  (add-to-list 'gnus-server-line-format-alist '(?D (+gnus-server-status) ?s))
+  (add-to-list 'gnus-server-line-format-alist '(?L (+gnus-server-label) ?s))
+  (setq gnus-server-line-format "  %D  %*%(%L%)\n"))
 
 ;; Summary mode commands for Gnus
 (use-package gnus-sum
@@ -194,6 +325,23 @@ This is an overlay, as Gnus counts on its lines."
   (let ((time (+gnus-article-time header)))
     (if time (format-time-string "%H:%M" time) "")))
 
+(defvar +gnus-author-width 16
+  "Width of the author column in the summary buffer.")
+
+(defun gnus-user-format-function-a (header)
+  "Return the author of the article with HEADER in a fixed-width column.
+Prefer the display name over the address, and truncate by display width
+so that wide characters stay aligned."
+  (let* ((from (or (mail-header-from header) ""))
+         ;; Gwene-style "@handle Display Name <...>": drop the handle.
+         (from (replace-regexp-in-string "\\`\\s-*@[^ <]+ +\\([^ <]\\)" "\\1" from))
+         (parts (ignore-errors (mail-extract-address-components from)))
+         (name (string-trim (or (car parts)
+                                (and (cadr parts)
+                                     (car (split-string (cadr parts) "@")))
+                                from))))
+    (truncate-string-to-width name +gnus-author-width 0 ?\s "…")))
+
 (defun +gnus-summary-days ()
   "Show a heading above the threads of each day.
 The day is that of the latest article.  Older ones show their date."
@@ -237,7 +385,7 @@ The day is that of the latest article.  Older ones show their date."
 
 (with-eval-after-load 'gnus-sum
   (setq gnus-face-4 'shadow
-        gnus-summary-line-format "%U%R %4{%6uT%}  %B%~(max-right 50)s%66=%4{%~(max-right 28)f%}\n")
+        gnus-summary-line-format "%U%R %4{%6uT%}  %4{%ua%}  %B%s\n")
   (add-hook 'gnus-summary-prepared-hook #'+gnus-summary-days))
 
 (use-package message
