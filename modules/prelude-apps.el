@@ -236,6 +236,7 @@
 
 ;; Bangumi (bgm.tv): your collection of anime, books, etc.
 (use-package bangumi
+  :ensure nil
   :commands (bangumi bangumi-season bangumi-airing bangumi-add bangumi-groups))
 
 (provide 'prelude-apps)
