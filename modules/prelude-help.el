@@ -135,4 +135,34 @@ The link is obtained as if it was returned from
   :defer t
   :hook (Info-selection . info-colors-fontify-node))
 
+;; Prettify Info: a centered reading column, some air between lines,
+;; larger headings and bullets for menu entries.
+
+(defun +Info-bulletize-menu ()
+  "Display the `*' of menu entries and list items as a bullet.
+This uses a display property, as Info parses the text itself."
+  (with-silent-modifications
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward "^[ \t]*\\(\\*\\) " nil t)
+        (unless (looking-at-p "Menu:")
+          (put-text-property (match-beginning 1) (match-end 1)
+                             'display (propertize "•" 'face 'shadow)))))))
+
+(defun +Info-prettify ()
+  "Set up the look of an Info buffer."
+  (setq-local line-spacing 0.15
+              visual-fill-column-width 82
+              visual-fill-column-center-text t)
+  (visual-fill-column-mode 1))
+
+(with-eval-after-load 'info
+  (set-face-attribute 'info-title-1 nil :height 1.5)
+  (set-face-attribute 'info-title-2 nil :height 1.3)
+  (set-face-attribute 'info-title-3 nil :height 1.15)
+  (set-face-attribute 'info-title-4 nil :height 1.05)
+  (set-face-attribute 'info-menu-header nil :inherit 'info-title-4)
+  (add-hook 'Info-mode-hook #'+Info-prettify)
+  (add-hook 'Info-selection-hook #'+Info-bulletize-menu))
+
 (provide 'prelude-help)
