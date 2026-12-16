@@ -543,10 +543,10 @@ The DWIM behaviour of this command is as follows:
   :after tramp
   :load-path "lisp/tramp-rpc/lisp")
 
-;; Integrate with the system clipboard on TUI.
-(use-package xclip
-  :when (not (display-graphic-p))
-  :hook (after-init . xclip-mode))
+;; System clipboard on TUI: term/xterm.el copies via OSC 52 on its own
+;; when the terminal lists 52 in its primary DA (WezTerm does).  Don't
+;; use the xclip package: it hangs at times, and it forcibly disables
+;; OSC 52 once loaded.  Paste with the terminal's paste key.
 
 ;; Commands
 (defun +insert-iso-date ()

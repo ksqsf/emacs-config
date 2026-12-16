@@ -87,8 +87,9 @@ position NAME."
 
 (defun +fuzzy-score (words string)
   "Return (COST . POSITIONS) of WORDS in STRING; a lower cost is better.
-WORDS are lists of a word, whether to ignore its case, and its regexp from
-`+fuzzy-starts-regexp'.  Each of them matches other letters than those before it, if possible."
+WORDS are lists of a word, whether to ignore its case, and its regexp
+from `+fuzzy-starts-regexp'.  Each of them matches other letters than
+those before it, if possible."
   (let ((name (if (and (string-search "/" string)
                        (string-match "\\`[^ ]*/\\([^ /]+/?\\)\\'" string))
                   (match-beginning 1)
