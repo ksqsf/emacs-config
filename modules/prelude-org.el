@@ -439,9 +439,6 @@ HEADER is the header of the group.  The FIRST group starts the section."
 
 ;; The weekly review starts with what was done in the last week, by
 ;; project: the titles of what was done, and how much was cancelled.
-(defconst +org-review-done-max 8
-  "How many titles of what was done to show for each file at most.")
-
 (defun +org-review--header (text)
   "Insert TEXT as the header of a block of the review, at the end."
   (goto-char (point-max))
@@ -501,7 +498,7 @@ For a block of `org-agenda-custom-commands'."
       (insert (propertize "  Nothing.\n" 'face 'shadow)))
     (pcase-dolist (`(,title ,marker ,done ,cancelled) files)
       (insert (propertize
-               (concat "  " (propertize title 'face 'bold) "  "
+               (concat "  " (if done "▸ " "  ") (propertize title 'face 'bold) "  "
                        (propertize
                         (string-join
                          (delq nil (list (and done (format "%d done" (length done)))
@@ -511,13 +508,43 @@ For a block of `org-agenda-custom-commands'."
                         'face 'shadow))
                'org-marker marker)
               "\n")
-      (dolist (entry (take +org-review-done-max done))
-        (insert (propertize (concat "      " (car entry)) 'org-marker (cdr entry))
-                "\n"))
-      (when (> (length done) +org-review-done-max)
-        (insert (propertize (format "      … and %d more\n"
-                                    (- (length done) +org-review-done-max))
-                            'face 'shadow))))))
+      (let ((header (line-beginning-position 0))
+            (start (point)))
+        (dolist (entry done)
+          (insert (propertize (concat "        " (car entry)) 'org-marker (cdr entry))
+                  "\n"))
+        (when done
+          (+org-review--fold header start (point)))))))
+
+;; The titles of what was done are folded under each file; TAB on the
+;; line of the file shows or hides them.
+(defvar-keymap +org-review-fold-map
+  "TAB" #'+org-review-toggle
+  "<tab>" #'+org-review-toggle)
+
+(defun +org-review--fold (header start end)
+  "Fold the lines from START to END under the line at HEADER."
+  (let ((overlay (make-overlay start end)))
+    (overlay-put overlay 'invisible t)
+    (overlay-put overlay 'evaporate t)
+    (add-text-properties header (1- start)
+                         (list '+org-review-fold overlay
+                               'keymap +org-review-fold-map
+                               'help-echo "TAB: show or hide, RET: open"))))
+
+(defun +org-review-toggle ()
+  "Show or hide what is folded under the line at point."
+  (interactive)
+  (when-let* ((overlay (get-text-property (line-beginning-position) '+org-review-fold)))
+    (let ((inhibit-read-only t)
+          (shown (overlay-get overlay 'invisible)))
+      (overlay-put overlay 'invisible (not shown))
+      (save-excursion
+        (beginning-of-line)
+        (when (re-search-forward "[▸▾]" (line-end-position) t)
+          (let ((props (text-properties-at (match-beginning 0))))
+            (replace-match (if shown "▾" "▸"))
+            (set-text-properties (match-beginning 0) (match-end 0) props)))))))
 
 ;; The weekly review lists each project with what it has to do next,
 ;; so that one without a next action, which is not in the agenda, is
