@@ -34,7 +34,6 @@
   ("l" +find-ledger-file "ledger" :exit t)
   ("o" +open-org-dir "open dir" :exit t)
   ("f" +find-org "find file" :exit t)
-  ("j" org-journal-new-entry "journal" :exit t)
   ("p" +org-new-project "new project" :exit t)
   ("s" +org-project-set-status "project status" :exit t))
 (global-set-key (kbd "C-c o") 'hydra-org/body)
@@ -646,6 +645,78 @@ done in it for `+org-review-stale-days' days."
                  'help-echo "RET: open the project")
                 "\n")))))
 
+;; All habits, due or not, with how consistently they were kept: in the
+;; daily view they are only there when due.
+(defun +org-habits--streak (dates interval today)
+  "Return how many times in a row the habit was done on DATES.
+DATES are days, newest first; INTERVAL is the most days allowed between
+two times, and it is broken if TODAY is later than that after the last."
+  (if (or (null dates) (> (- today (car dates)) interval))
+      0
+    (let ((count 1))
+      (while (and (cdr dates) (<= (- (car dates) (cadr dates)) interval))
+        (cl-incf count)
+        (setq dates (cdr dates)))
+      count)))
+
+(defun +org-habits--collect (file)
+  "Return the open habits in FILE as plists, in the order of the file."
+  (with-current-buffer (org-get-agenda-file-buffer file)
+    (org-with-wide-buffer
+     (let (habits)
+       (org-map-entries
+        (lambda ()
+          (when (and (org-is-habit-p) (not (org-entry-is-done-p)))
+            ;; Enough of the log for a long streak.
+            (when-let* ((habit (ignore-errors
+                                 (let ((org-habit-preceding-days 400))
+                                   (org-habit-parse-todo)))))
+              (let* ((today (org-today))
+                     (dates (seq-uniq (sort (copy-sequence (org-habit-done-dates habit))
+                                            #'>)))
+                     (interval (or (org-habit-deadline-repeat habit)
+                                   (org-habit-scheduled-repeat habit))))
+                (push (list :title (org-link-display-format (org-get-heading t t t t))
+                            :marker (point-marker)
+                            :graph (+org-habit--graph habit)
+                            :streak (+org-habits--streak dates interval today)
+                            :month (seq-count (lambda (d) (> d (- today 30))) dates)
+                            :last (and dates (- today (car dates)))
+                            :late (> today (org-habit-scheduled habit)))
+                      habits)))))
+        nil 'file)
+       (nreverse habits)))))
+
+(defun +org-review-habits (&rest _)
+  "Insert every open habit with its consistency graph and streak.
+For a block of `org-agenda-custom-commands'."
+  (require 'org-habit)
+  (let ((inhibit-read-only t)
+        (habits (mapcan #'+org-habits--collect (org-agenda-files nil 'ifmode))))
+    (+org-review--header "Habits")
+    (unless habits
+      (insert (propertize "  None.\n" 'face 'shadow)))
+    (dolist (habit habits)
+      (let ((last (plist-get habit :last))
+            (streak (plist-get habit :streak)))
+        (insert (propertize
+                 (concat
+                  "  " (+org-agenda--pad (plist-get habit :title) 20) " "
+                  (plist-get habit :graph) "  "
+                  (propertize (format "%3d streak" streak)
+                              'face (if (zerop streak) 'warning 'success))
+                  (propertize (format "  %2d in 30d  " (plist-get habit :month))
+                              'face 'shadow)
+                  (propertize (pcase last
+                                ('nil "never done")
+                                (0 "done today")
+                                (1 "done yesterday")
+                                (_ (format "done %dd ago" last)))
+                              'face (if (plist-get habit :late) 'warning 'shadow)))
+                 'org-marker (plist-get habit :marker)
+                 'help-echo "RET: open the habit")
+                "\n")))))
+
 (defconst +org-agenda-inbox-block
   `(todo ""
          ((org-agenda-overriding-header
@@ -701,6 +772,8 @@ done in it for `+org-review-stale-days' days."
                    (org-agenda-start-on-weekday nil)
                    (org-habit-show-habits nil)
                    (org-deadline-warning-days 0)))))
+        ;; Every habit, kept or not.
+        ("h" "Habits" ((+org-review-habits "")))
         ;; Things to read are not next actions, so they have a view of
         ;; their own.
         ("r" "To read"
@@ -948,15 +1021,19 @@ END is the end of the line."
   (+org-habit-set-faces))
 (add-hook 'enable-theme-functions #'+org-habit-set-faces)
 
+(defun +org-habit--graph (habit)
+  "Return the consistency graph of HABIT, from `org-habit-parse-todo'."
+  (let ((moment (time-subtract nil (* 3600 org-extend-today-until))))
+    (org-habit-build-graph
+     habit
+     (time-subtract moment (days-to-time org-habit-preceding-days))
+     moment
+     (time-add moment (days-to-time org-habit-following-days)))))
+
 (defun +org-agenda--habit-graph ()
-  "Return the consistency graph of the habit at point, or nil."
+  "Return the consistency graph of the habit at point in the agenda, or nil."
   (when-let* ((habit (org-get-at-bol 'org-habit-p)))
-    (let ((moment (time-subtract nil (* 3600 org-extend-today-until))))
-      (org-habit-build-graph
-       habit
-       (time-subtract moment (days-to-time org-habit-preceding-days))
-       moment
-       (time-add moment (days-to-time org-habit-following-days))))))
+    (+org-habit--graph habit)))
 
 (defun +org-agenda--show-habit (start end)
   "Show \"Habit\" in the time column of the line from START to END.
@@ -1035,7 +1112,7 @@ a habit, also insert its consistency graph under the title."
                            graph))))))
 
 ;; LaTeX preview
-(setq org-latex-preview-ltxpng-directory (no-littering-expand-var-file-name "org/ltxpng"))
+(setq org-preview-latex-image-directory (no-littering-expand-var-file-name "org/ltxpng"))
 (setq org-preview-latex-default-process 'xelatex)
 (when k|mac
   (with-eval-after-load 'org
@@ -1075,6 +1152,8 @@ a habit, also insert its consistency graph under the title."
 
 ;; What is waited for is followed up in a week, unless rescheduled.
 ;; It is then in the schedule, so not among the next actions until then.
+(defvar org-state)
+(defvar org-last-state)
 (defun +org-wait-follow-up ()
   "Schedule a task that starts waiting for a week later, and unschedule it
 when it stops.  For `org-after-todo-state-change-hook'."
@@ -1123,7 +1202,7 @@ when it stops.  For `org-after-todo-state-change-hook'."
 
 ;; (org) Speed Keys
 (setq org-use-speed-commands
-      (lambda () (and (looking-at org-outline-regexp) (looking-back "^\\**"))))
+      (lambda () (and (looking-at org-outline-regexp) (looking-back "^\\**" (line-beginning-position)))))
 
 
 ;; Projects.  A project is a file with the tag "project"; its tasks are
@@ -1269,7 +1348,7 @@ When it is done, offer to move it to Projects/Archive, out of the agenda."
         rows)
     (org-map-entries
      (lambda ()
-       (when-let ((value (org-entry-get nil property)))
+       (when-let* ((value (org-entry-get nil property)))
          (cl-incf (gethash value counts 0))))
      nil 'file)
     (maphash
@@ -1354,7 +1433,7 @@ When it is done, offer to move it to Projects/Archive, out of the agenda."
 
   (defun org-protocol-find-file-fix-wsl-path (path)
     "Change Windows-style paths to WSL-style paths if inside WSL."
-    (if (not (string-match-p "-[Mm]icrosoft" operating-system-release))
+    (if (not k|wsl)
         path
       (save-match-data
         (if (/= 0 (string-match "^\\([a-zA-Z]\\):\\(/.*\\)" path))
