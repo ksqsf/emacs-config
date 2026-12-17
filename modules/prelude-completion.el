@@ -169,18 +169,32 @@ those before it, if possible."
 
 (defun +fuzzy-adjust-metadata (metadata)
   "Make METADATA sort completions by their score.
-Those with the same score stay in the usual order, recent ones first."
+Those with the same score stay in the usual order, recent ones first.
+Groups, like the sources of `consult-buffer', stay in their usual order:
+completions are sorted only within them."
   (let ((sort-usual (or (completion-metadata-get metadata 'display-sort-function)
                         (bound-and-true-p vertico-sort-function)
-                        #'identity)))
+                        #'identity))
+        (group (completion-metadata-get metadata 'group-function)))
     `(metadata
       (display-sort-function
        . ,(lambda (candidates)
             (let ((candidates (funcall sort-usual candidates)))
               (if (and candidates (get-text-property 0 '+fuzzy-score (car candidates)))
-                  (sort candidates
-                        :key (lambda (candidate)
-                               (car (get-text-property 0 '+fuzzy-score candidate))))
+                  (let ((ranks (make-hash-table :test #'equal)))
+                    (when group
+                      (dolist (candidate candidates)
+                        (let ((title (funcall group candidate nil)))
+                          (unless (gethash title ranks)
+                            (puthash title (hash-table-count ranks) ranks)))))
+                    (sort candidates
+                          :key (lambda (candidate)
+                                 (let ((score (car (get-text-property
+                                                    0 '+fuzzy-score candidate))))
+                                   (if group
+                                       (cons (gethash (funcall group candidate nil) ranks)
+                                             score)
+                                     score)))))
                 candidates))))
       ,@(cdr metadata))))
 
