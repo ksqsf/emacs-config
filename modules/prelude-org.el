@@ -334,6 +334,17 @@ They are in the view `C-c a r' instead of among the next actions.")
   (string-match-p +org-agenda-reading-files
                   (or (buffer-file-name (buffer-base-buffer)) "")))
 
+(defun +org-agenda--cmp-reading-state (a b)
+  "Compare agenda entries A and B by how far reading them has come.
+DOING comes first, then NEXT, TODO and WAIT."
+  (let ((rank (lambda (entry)
+                (or (seq-position '("DOING" "NEXT" "TODO" "WAIT" "WAITING")
+                                  (get-text-property 1 'todo-state entry))
+                    5))))
+    (let ((ra (funcall rank a)) (rb (funcall rank b)))
+      (cond ((< ra rb) -1)
+            ((> ra rb) +1)))))
+
 ;; A project file has a status, in a line like "#+status: someday".
 ;; Only active projects have next actions.
 (defconst +org-project-statuses '("active" "someday" "paused" "done")
@@ -452,14 +463,18 @@ HEADER is the header of the group.  The FIRST group starts the section."
       (+org-agenda--denote-title (file-name-nondirectory file))
       (file-name-base file)))
 
-(defun +org-review--closed-recently-p (since)
-  "Return non-nil if the entry at point is done, and was closed after SINCE."
+(defun +org-review--closed-recently-p (since &optional until)
+  "Return non-nil if the entry at point is done, and was closed after SINCE.
+If UNTIL is given, it must also have been closed before it."
   (and (org-entry-is-done-p)
        (when-let* ((closed (org-entry-get nil "CLOSED")))
-         (time-less-p since (org-time-string-to-time closed)))))
+         (let ((time (org-time-string-to-time closed)))
+           (and (time-less-p since time)
+                (or (null until) (time-less-p time until)))))))
 
-(defun +org-review--done (file since)
+(defun +org-review--done (file since &optional until)
   "Return what was done in FILE after SINCE, or nil if nothing.
+If UNTIL is given, only what was done before it.
 It is a list (TITLE MARKER DONE CANCELLED), where DONE is a list of
 \(HEADING . MARKER) for the entries that were done, outermost only, and
 CANCELLED the number of those that were cancelled."
@@ -468,12 +483,12 @@ CANCELLED the number of those that were cancelled."
      (let ((done nil) (cancelled 0))
        (org-map-entries
         (lambda ()
-          (when (and (+org-review--closed-recently-p since)
+          (when (and (+org-review--closed-recently-p since until)
                      ;; Within something done that week, it is part of it.
                      (not (save-excursion
                             (catch 'found
                               (while (org-up-heading-safe)
-                                (when (+org-review--closed-recently-p since)
+                                (when (+org-review--closed-recently-p since until)
                                   (throw 'found t)))))))
             (if (member (org-get-todo-state) '("CANCELLED" "CNCL"))
                 (cl-incf cancelled)
@@ -485,15 +500,23 @@ CANCELLED the number of those that were cancelled."
          (list (+org-review--file-title file) (copy-marker (point-min))
                (nreverse done) cancelled))))))
 
-(defun +org-review-done (&rest _)
+(defun +org-review-done (&optional period)
   "Insert what was done in the last 7 days, by file.
-For a block of `org-agenda-custom-commands'."
+For a block of `org-agenda-custom-commands'.  If PERIOD is a cons
+\(SINCE . UNTIL), what was done between those times instead."
   (let* ((inhibit-read-only t)
-         (since (time-subtract nil (days-to-time 7)))
-         (files (sort (delq nil (mapcar (lambda (file) (+org-review--done file since))
+         (period (and (consp period) period))
+         (since (or (car period) (time-subtract nil (days-to-time 7))))
+         (until (cdr period))
+         (files (sort (delq nil (mapcar (lambda (file) (+org-review--done file since until))
                                         (org-agenda-files nil 'ifmode)))
                       (lambda (a b) (> (length (nth 2 a)) (length (nth 2 b)))))))
-    (+org-review--header "Done in the last 7 days")
+    (+org-review--header
+     (if period
+         (format "Done from %s to %s"
+                 (format-time-string "%F %a" since)
+                 (format-time-string "%F %a" (time-subtract until (days-to-time 1))))
+       "Done in the last 7 days"))
     (unless files
       (insert (propertize "  Nothing.\n" 'face 'shadow)))
     (pcase-dolist (`(,title ,marker ,done ,cancelled) files)
@@ -552,19 +575,29 @@ For a block of `org-agenda-custom-commands'."
 (defconst +org-review-stale-days 14
   "A project with nothing done for longer than this many days is stale.")
 
-(defun +org-review--project (file)
-  "Return a plist describing the project in FILE, or nil if it is none."
+(defun +org-review--project (file &optional period)
+  "Return a plist describing the project in FILE, or nil if it is none.
+With PERIOD, a cons (SINCE . UNTIL), it is described as at UNTIL, from
+what was done before then; nil if it was not created yet."
   (with-current-buffer (org-get-agenda-file-buffer file)
-    (when (member "project" org-file-tags)
+    (when (and (member "project" org-file-tags)
+               (not (and period
+                         (when-let* ((created (+org-review--created file)))
+                           (not (time-less-p created (cdr period)))))))
       (org-with-wide-buffer
-       (let ((open 0) (next 0) (wait 0) last)
+       (let ((open 0) (next 0) (wait 0) (in-period 0) last since-start)
          (org-map-entries
           (lambda ()
             (let ((state (org-get-todo-state)))
               (cond ((org-entry-is-done-p)
                      (when-let* ((closed (org-entry-get nil "CLOSED")))
                        (let ((time (org-time-string-to-time closed)))
-                         (when (or (null last) (time-less-p last time))
+                         (when (and period (not (time-less-p time (car period))))
+                           (setq since-start t)
+                           (when (time-less-p time (cdr period))
+                             (cl-incf in-period)))
+                         (when (and (or (null period) (time-less-p time (cdr period)))
+                                    (or (null last) (time-less-p last time)))
                            (setq last time)))))
                     (state
                      (cl-incf open)
@@ -577,41 +610,65 @@ For a block of `org-agenda-custom-commands'."
                :status (+org-project-status)
                :marker (copy-marker (point-min))
                :open open :next next :wait wait
+               ;; Done in PERIOD, and whether anything was done since it
+               ;; started, then or later.
+               :in-period in-period :since-start since-start
                ;; Without anything done, since it was created.
                :done (and last t)
                :age (when-let* ((time (or last (+org-review--created file))))
-                      (floor (/ (float-time (time-subtract nil time)) 86400)))))))))
+                      ;; Until the end of PERIOD, if it is over.
+                      (let ((end (and period (time-less-p (cdr period) nil)
+                                      (cdr period))))
+                        (floor (/ (float-time (time-subtract end time)) 86400))))))))))
 
 (defun +org-review--created (file)
   "Return when FILE was created, from its Denote identifier, or nil."
   (when (string-match "\\`[0-9]\\{8\\}T[0-9]\\{6\\}" (file-name-nondirectory file))
     (encode-time (iso8601-parse (match-string 0 (file-name-nondirectory file))))))
 
-(defun +org-review--rank (project)
-  "Return how urgently PROJECT needs attention, lowest first."
+(defun +org-review--rank (project &optional period)
+  "Return how urgently PROJECT needs attention, lowest first.
+With PERIOD, it cannot be told whether it was stuck then."
   (let ((age (plist-get project :age)))
-    (cond ((zerop (+ (plist-get project :next) (plist-get project :wait))) 0)
+    (cond ((and (not period)
+                (zerop (+ (plist-get project :next) (plist-get project :wait))))
+           0)
           ((or (null age) (> age +org-review-stale-days)) 1)
           (t 2))))
 
-(defun +org-review-projects (&rest _)
+(defun +org-review-projects (&optional period)
   "Insert the projects for the weekly review.
 For a block of `org-agenda-custom-commands'.  Those that are not active
 are only listed, at the end.  A project is stuck without
 an unblocked NEXT or DOING task, or a WAIT one, and stale if nothing was
-done in it for `+org-review-stale-days' days."
-  (let ((inhibit-read-only t)
-        (projects (sort (delq nil (mapcar #'+org-review--project
-                                          (org-agenda-files nil 'ifmode)))
+done in it for `+org-review-stale-days' days.
+
+If PERIOD is a cons (SINCE . UNTIL), the projects are as they were then,
+as far as can be told: those created later are left out, and so are
+those not active now that had nothing done then or later.  What they
+had to do then is not known, so instead of it, what was done then."
+  (let* ((inhibit-read-only t)
+         (period (and (consp period) period))
+         (over (and period (time-less-p (cdr period) nil)))
+         (projects (sort (seq-filter
+                          (lambda (p) (or (not period)
+                                          (equal (plist-get p :status) "active")
+                                          (plist-get p :since-start)))
+                          (delq nil (mapcar (lambda (file) (+org-review--project file period))
+                                            (org-agenda-files nil 'ifmode))))
                         (lambda (a b)
-                          (let ((ra (+org-review--rank a)) (rb (+org-review--rank b)))
+                          (let ((ra (+org-review--rank a period))
+                                (rb (+org-review--rank b period)))
                             (if (/= ra rb) (< ra rb)
                               (> (or (plist-get a :age) most-positive-fixnum)
                                  (or (plist-get b :age) most-positive-fixnum))))))))
     (+org-review--header "Projects")
-    (dolist (project (seq-filter (lambda (p) (equal (plist-get p :status) "active"))
-                                 projects))
-      (let* ((rank (+org-review--rank project))
+    (unless projects
+      (insert (propertize "  None.\n" 'face 'shadow)))
+    (dolist (project (if period projects
+                       (seq-filter (lambda (p) (equal (plist-get p :status) "active"))
+                                   projects)))
+      (let* ((rank (+org-review--rank project period))
              (age (plist-get project :age))
              (line
               (concat
@@ -620,23 +677,32 @@ done in it for `+org-review-stale-days' days."
                (propertize (+org-agenda--pad (pcase rank (0 "STUCK") (1 "stale") (_ "")) 6)
                            'face (pcase rank (0 'error) (1 'warning) (_ 'default)))
                " "
-               (propertize (format "%2d next  %2d wait  %3d backlog"
-                                   (plist-get project :next) (plist-get project :wait)
-                                   (- (plist-get project :open) (plist-get project :next)
-                                      (plist-get project :wait)))
+               (propertize (if period
+                               (format "%3d done then              "
+                                       (plist-get project :in-period))
+                             (format "%2d next  %2d wait  %3d backlog"
+                                     (plist-get project :next) (plist-get project :wait)
+                                     (- (plist-get project :open) (plist-get project :next)
+                                        (plist-get project :wait))))
                            'face 'shadow)
                "   "
                (propertize (cond ((null age) "nothing done")
-                                 ((plist-get project :done) (format "last done %dd ago" age))
-                                 (t (format "created %dd ago" age)))
+                                 ((plist-get project :done)
+                                  (format (if over "last done %dd before its end"
+                                            "last done %dd ago")
+                                          age))
+                                 (t (format (if over "created %dd before its end"
+                                              "created %dd ago")
+                                            age)))
                            'face (if (eq rank 1) 'warning 'shadow)))))
         (insert (propertize line
                             'org-marker (plist-get project :marker)
                             'help-echo "RET: open the project")
                 "\n")))
     ;; The others, to decide whether to start them again, or archive them.
-    (when-let* ((others (seq-remove (lambda (p) (equal (plist-get p :status) "active"))
-                                    projects)))
+    (when-let* ((others (and (not period)
+                             (seq-remove (lambda (p) (equal (plist-get p :status) "active"))
+                                         projects))))
       (insert (propertize "\n  NOT ACTIVE\n" 'face '(:inherit shadow :weight bold)))
       (dolist (project (sort others :key (lambda (p) (plist-get p :status))))
         (insert (propertize
@@ -730,6 +796,33 @@ For a block of `org-agenda-custom-commands'."
            '(+org-agenda--skip-unless (lambda () (eq (+org-agenda--group) 'inbox))))))
   "A block of the agenda with what is to be clarified in the inbox.")
 
+(defun +org-review--blocks (&optional period)
+  "Return the blocks of the weekly review.
+Without PERIOD, it is of the last 7 days.  With PERIOD, a cons
+\(SINCE . UNTIL), it is of that period, and what comes is what came
+after it, if the period is a week; not after a longer one.  The inbox and
+what is waited for are as they are now: Org keeps no record of them."
+  `((+org-review-done ',period)
+    ,+org-agenda-inbox-block
+    (+org-review-projects ',period)
+    (todo "WAIT|WAITING"
+          ((org-agenda-overriding-header "\nWaiting (all)\n")
+           (org-agenda-block-separator ?─)
+           ;; Also those that are followed up later.
+           (org-agenda-todo-ignore-scheduled nil)))
+    ,@(unless (and period
+                   (> (float-time (time-subtract (cdr period) (car period)))
+                      (* 8 86400)))
+        `((agenda ""
+                  ((org-agenda-overriding-header "\nNext 14 days")
+                   (org-agenda-block-separator ?─)
+                   (org-agenda-start-day
+                    ,(if period (format-time-string "%F" (cdr period)) "+1d"))
+                   (org-agenda-span 14)
+                   (org-agenda-start-on-weekday nil)
+                   (org-habit-show-habits nil)
+                   (org-deadline-warning-days 0)))))))
+
 (setq org-agenda-custom-commands
       `(("n" "Today and next actions"
          ((agenda ""
@@ -756,23 +849,7 @@ For a block of `org-agenda-custom-commands'."
           ,(+org-agenda--next-actions 'single "Single actions")))
         ;; Once a week: are all projects moving, whom to ask about what, and
         ;; what is coming.
-        ("w" "Weekly review"
-         ((+org-review-done "")
-          ,+org-agenda-inbox-block
-          (+org-review-projects "")
-          (todo "WAIT|WAITING"
-                ((org-agenda-overriding-header "\nWaiting (all)\n")
-                 (org-agenda-block-separator ?─)
-                 ;; Also those that are followed up later.
-                 (org-agenda-todo-ignore-scheduled nil)))
-          (agenda ""
-                  ((org-agenda-overriding-header "\nNext 14 days")
-                   (org-agenda-block-separator ?─)
-                   (org-agenda-start-day "+1d")
-                   (org-agenda-span 14)
-                   (org-agenda-start-on-weekday nil)
-                   (org-habit-show-habits nil)
-                   (org-deadline-warning-days 0)))))
+        ("w" "Weekly review" ,(+org-review--blocks))
         ;; Every habit, kept or not.
         ("h" "Habits" ((+org-review-habits "")))
         ;; Things to read are not next actions, so they have a view of
@@ -780,8 +857,10 @@ For a block of `org-agenda-custom-commands'."
         ("r" "To read"
          ((todo ""
                 ((org-agenda-overriding-header "To Read\n")
+                 ;; What is being read first, then by priority.
+                 (org-agenda-cmp-user-defined #'+org-agenda--cmp-reading-state)
                  (org-agenda-sorting-strategy
-                  '(todo-state-up priority-down category-keep))
+                  '(user-defined-up priority-down category-keep))
                  (org-agenda-skip-function
                   '(+org-agenda--skip-unless #'+org-agenda--reading-p))))))))
 
@@ -1559,6 +1638,194 @@ When it is done, offer to move it to Projects/Archive, out of the agenda."
   (setq denote-journal-directory (expand-file-name "Journal" denote-directory)
         denote-journal-keyword "journal"
         denote-journal-title-format "%Y-%m-%d %A"))
+
+(defun +org--goto-or-add-heading (heading &optional sorted)
+  "Go to the top-level HEADING, added if there is none.
+It is added at the end, or if SORTED, among the headings sorted by their
+first word, newest at the top: before the first one that comes earlier."
+  (if-let* ((pos (org-find-exact-headline-in-buffer heading)))
+      (progn (goto-char pos) (org-fold-show-entry))
+    (let ((key (car (split-string heading)))
+          before)
+      (when sorted
+        (goto-char (point-min))
+        (while (and (not before) (re-search-forward "^\\* \\(\\S-+\\)" nil t))
+          (when (string< (match-string 1) key)
+            (setq before (match-beginning 0)))))
+      (if before
+          (progn (goto-char before)
+                 (insert "* " heading "\n\n")
+                 (forward-line -2)
+                 (end-of-line))
+        (goto-char (point-max))
+        (insert (if (bolp) "" "\n") "\n* " heading "\n")))))
+
+(defun +org-journal-open (&optional heading)
+  "Open today's journal entry, made if there is none, at HEADING if any."
+  (denote-journal-new-or-existing-entry)
+  (when heading
+    (+org--goto-or-add-heading heading)))
+
+;; Weekly.org, Monthly.org, Quarterly.org and Yearly.org have a heading
+;; for each period, the newest at the top.  Like denote-journal, M-x
+;; +org-weekly, +org-monthly, +org-quarterly and +org-yearly open the
+;; one of a day chosen in the calendar.  A summary is often written after
+;; its period is over, so the day offered is some days ago: the week of
+;; three days ago (on Monday to Wednesday, the last week), the month of
+;; ten, the quarter of fifteen and the year of thirty.
+(defun +org-period--read-date (prompt days-ago)
+  "Read a day with PROMPT in the calendar, offering the day DAYS-AGO."
+  (org-read-date nil t nil prompt (time-subtract nil (days-to-time days-ago))))
+
+(defun +org-period-note-open (file heading)
+  "Open FILE in `org-directory', at HEADING, added if there is none."
+  (let ((path (expand-file-name file org-directory)))
+    (find-file path)
+    (when (= (buffer-size) 0)
+      (insert "#+title: " (file-name-base path) "\n"))
+    (+org--goto-or-add-heading heading t)))
+
+(defun +org--midnight (time &optional days)
+  "Return midnight of the day DAYS after that of TIME.
+Days are counted on the calendar, so that a change of the clock for
+summer time between them does not matter."
+  (let ((d (decode-time time)))
+    (encode-time (list 0 0 0 (+ (nth 3 d) (or days 0)) (nth 4 d) (nth 5 d) nil -1 nil))))
+
+(defun +org-weekly--monday (time)
+  "Return the Monday of the week of TIME, at midnight."
+  (+org--midnight time (- 1 (string-to-number (format-time-string "%u" time)))))
+
+(defun +org-weekly--heading (time)
+  "Return the heading of the week of TIME, like 2026-W51 (12-14 – 12-20)."
+  (let* ((monday (+org-weekly--monday time))
+         (sunday (+org--midnight monday 6)))
+    (format "%s (%s – %s)"
+            (format-time-string "%G-W%V" monday)
+            (format-time-string "%m-%d" monday)
+            (format-time-string "%m-%d" sunday))))
+
+(defun +org-weekly--heading-monday (heading)
+  "Return the Monday of the week of HEADING, like 2026-W51 (…), or nil."
+  (when (string-match "\\`\\([0-9]\\{4\\}\\)-W\\([0-9]\\{2\\}\\)" heading)
+    ;; Week 1 is the one with January 4th in it.
+    (let* ((year (string-to-number (match-string 1 heading)))
+           (week (string-to-number (match-string 2 heading)))
+           (jan4 (encode-time (list 0 0 0 4 1 year nil -1 nil))))
+      (+org--midnight (+org-weekly--monday jan4) (* 7 (1- week))))))
+
+(defun +org-weekly (&optional time)
+  "Open Weekly.org at the week of TIME, with its review beside.
+Interactively, the day is chosen in the calendar."
+  (interactive (list (+org-period--read-date "Week of: " 3)))
+  (+org-period-note-open
+   "Weekly.org"
+   (+org-weekly--heading (or time (time-subtract nil (days-to-time 3)))))
+  (+org-period-agenda))
+
+;; The review of the period whose summary is read or written is beside
+;; it: like C-c a w, but of that week, month, quarter or year.
+(defun +org-period--range (heading)
+  "Return the period of HEADING as (SINCE . UNTIL), or nil.
+HEADING starts like 2026-W51, 2026-12, 2026-Q4 or 2026."
+  (cond
+   ((string-match "\\`[0-9]\\{4\\}-W[0-9]\\{2\\}" heading)
+    (let ((monday (+org-weekly--heading-monday heading)))
+      (cons monday (+org--midnight monday 7))))
+   ((string-match "\\`\\([0-9]\\{4\\}\\)-\\(?:\\([0-9]\\{2\\}\\)\\|Q\\([1-4]\\)\\)\\_>" heading)
+    (let* ((year (string-to-number (match-string 1 heading)))
+           (month (if (match-string 2 heading)
+                      (string-to-number (match-string 2 heading))
+                    (- (* 3 (string-to-number (match-string 3 heading))) 2)))
+           (months (if (match-string 2 heading) 1 3)))
+      (cons (encode-time (list 0 0 0 1 month year nil -1 nil))
+            (encode-time (list 0 0 0 1 (+ month months) year nil -1 nil)))))
+   ((string-match "\\`\\([0-9]\\{4\\}\\)\\_>" heading)
+    (let ((year (string-to-number (match-string 1 heading))))
+      (cons (encode-time (list 0 0 0 1 1 year nil -1 nil))
+            (encode-time (list 0 0 0 1 1 (1+ year) nil -1 nil)))))))
+
+(defun +org-period-agenda ()
+  "Show the review of the period whose heading point is under.
+In Weekly.org, Monthly.org, Quarterly.org or Yearly.org, under a heading
+like 2026-W51 (…), 2026-12, 2026-Q4 or 2026, it is of that period;
+elsewhere, of the last 7 days, like C-c a w."
+  (interactive)
+  (let* ((heading (and (derived-mode-p 'org-mode)
+                       (save-excursion
+                         (and (org-before-first-heading-p) (outline-next-heading))
+                         (ignore-errors
+                           (org-back-to-heading t)
+                           (while (org-up-heading-safe))
+                           (org-get-heading t t t t)))))
+         (period (and heading (+org-period--range heading))))
+    (save-selected-window
+      (let ((org-agenda-window-setup 'other-window))
+        (if period
+            (org-agenda-run-series (concat "Review of " (car (split-string heading)))
+                                   (list (+org-review--blocks period)))
+          (org-agenda nil "w"))))))
+
+(defalias '+org-weekly-agenda #'+org-period-agenda)
+
+(defun +org-monthly (&optional time)
+  "Open Monthly.org at the month of TIME, like 2026-12, with its review beside.
+Interactively, the day is chosen in the calendar."
+  (interactive (list (+org-period--read-date "Month of: " 10)))
+  (+org-period-note-open
+   "Monthly.org"
+   (format-time-string "%Y-%m" (or time (time-subtract nil (days-to-time 10)))))
+  (+org-period-agenda))
+
+(defun +org-quarterly (&optional time)
+  "Open Quarterly.org at the quarter of TIME, like 2026-Q4, with its review beside.
+Interactively, the day is chosen in the calendar."
+  (interactive (list (+org-period--read-date "Quarter of: " 15)))
+  (let* ((day (or time (time-subtract nil (days-to-time 15))))
+         (month (string-to-number (format-time-string "%m" day))))
+    (+org-period-note-open
+     "Quarterly.org"
+     (format "%s-Q%d" (format-time-string "%Y" day) (1+ (/ (1- month) 3)))))
+  (+org-period-agenda))
+
+(defun +org-yearly (&optional time)
+  "Open Yearly.org at the year of TIME, like 2026, with its review beside.
+Interactively, the day is chosen in the calendar."
+  (interactive (list (+org-period--read-date "Year of: " 30)))
+  (+org-period-note-open
+   "Yearly.org"
+   (format-time-string "%Y" (or time (time-subtract nil (days-to-time 30)))))
+  (+org-period-agenda))
+
+;; A link like [[launch:anki][Anki]] in a task's heading opens what the
+;; task is done in; from the agenda, with C-c C-o on its line.
+(defcustom +org-launchers
+  '(("journal" . (lambda () (+org-journal-open "今日總結")))
+    ("anki" . "'/mnt/d/Program Files/Anki/Anki.exe'")
+    ("reading" . (lambda () (org-agenda nil "r")))
+    ("weekly" . +org-weekly)
+    ("monthly" . +org-monthly)
+    ("quarterly" . +org-quarterly)
+    ("yearly" . +org-yearly))
+  "What a launch: link can open, as an alist of (NAME . ACTION).
+ACTION is a function called with no arguments, or a shell command."
+  :type '(alist :key-type string
+                :value-type (choice function string))
+  :group 'org-link)
+
+(defun +org-launch (name &optional _)
+  "Run the launcher NAME in `+org-launchers'."
+  (let ((action (or (cdr (assoc name +org-launchers))
+                    (user-error "No launcher named %s" name))))
+    (if (stringp action)
+        (start-process-shell-command name nil action)
+      (funcall action))))
+
+(with-eval-after-load 'ol
+  (org-link-set-parameters
+   "launch" :follow #'+org-launch
+   :complete (lambda (&optional _)
+               (concat "launch:" (completing-read "Launcher: " +org-launchers)))))
 
 (use-package consult-denote
   :after denote
