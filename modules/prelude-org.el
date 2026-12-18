@@ -1139,7 +1139,7 @@ a habit, also insert its consistency graph under the title."
 ;; both are next actions.  WAIT is for what someone else has to do
 ;; first; Org asks for a note saying what.  CANCELLED is done, but struck through.
 (setq org-todo-keywords
-      '((sequence "TODO(t)" "NEXT(n)" "DOING(d)" "WAIT(w@)" "|" "DONE(D)" "CANCELLED(c@)"))
+      '((sequence "TODO(t)" "NEXT(n)" "DOING(i)" "WAIT(w@)" "|" "DONE(d)" "CANCELLED(c@)"))
       org-todo-keyword-faces
       '(("DOING" . (:inherit (bold font-lock-function-name-face)))
         ("WAIT" . (:inherit (bold warning)))))
