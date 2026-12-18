@@ -356,8 +356,8 @@ They are cached, as the agenda asks for each entry."
   (when (member "project" org-file-tags)
     (or (+org-project--keyword "STATUS") (car +org-project-statuses))))
 
-;; Projects with "#+priority: A" come first among the next actions, and
-;; those with C last.
+;; Among next actions of the same priority, those of projects with
+;; "#+priority: A" come first, and those with C last.
 (defun +org-project-priority ()
   "Return the priority of the project in this buffer, as a character."
   (let ((priority (+org-project--keyword "PRIORITY")))
@@ -429,9 +429,10 @@ HEADER is the header of the group.  The FIRST group starts the section."
           ;; Scheduled tasks and near deadlines are in the schedule.
           (org-agenda-todo-ignore-scheduled 'all)
           (org-agenda-todo-ignore-deadlines 'near)
-          ;; Projects by their priority, keeping the order of files.
+          ;; By the priority of the task, then of its project, keeping
+          ;; the order of files.
           (org-agenda-cmp-user-defined #'+org-agenda--cmp-project)
-          (org-agenda-sorting-strategy '(user-defined-up priority-down category-keep))
+          (org-agenda-sorting-strategy '(priority-down user-defined-up category-keep))
           (org-agenda-skip-function
            '(+org-agenda--skip-unless
              (lambda () (eq (+org-agenda--group) ',group)))))))
