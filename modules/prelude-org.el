@@ -16,6 +16,7 @@
 (setq org-directory "~/org")
 (setq org-agenda-files '("~/org/Todo.org" "~/org" "~/org/Projects/"))
 (setq org-agenda-span 13)
+(setq org-deadline-warning-days 100)
 (setq org-agenda-start-day "-3d")
 (setq org-agenda-todo-ignore-scheduled 'future)
 (setq org-agenda-show-future-repeats nil)
@@ -1294,16 +1295,33 @@ when it stops.  For `org-after-todo-state-change-hook'."
                   (member "project" org-file-tags)))
               (org-agenda-files nil 'ifmode)))
 
-(defun +org-read-project (prompt &optional single)
+(defun +org-read-project (prompt &optional single create)
   "Read a project with PROMPT, by its title, and return its file.
-If SINGLE, \"Single actions\" can also be read, for `+org-inbox-file'."
-  (let ((projects (append
-                   (and single `(("Single actions" . ,(expand-file-name +org-inbox-file))))
-                   (mapcar (lambda (file)
-                             (with-current-buffer (org-get-agenda-file-buffer file)
-                               (cons (+org-review--file-title file) file)))
-                           (+org-project-files)))))
-    (cdr (assoc (completing-read prompt projects nil t) projects))))
+If SINGLE, \"Single actions\" can also be read, for `+org-inbox-file'.
+If CREATE, a new title, once confirmed, creates a project with it."
+  (let* ((projects (append
+                    (and single `(("Single actions" . ,(expand-file-name +org-inbox-file))))
+                    (mapcar (lambda (file)
+                              (with-current-buffer (org-get-agenda-file-buffer file)
+                                (cons (+org-review--file-title file) file)))
+                            (+org-project-files))))
+         (title (completing-read prompt projects nil (if create 'confirm t))))
+    (or (cdr (assoc title projects))
+        (if (string-blank-p title)
+            (user-error "No project")
+          (save-window-excursion (+org-project--create title))))))
+
+(defun +org-project--create (title &optional template)
+  "Create a project with TITLE in Projects, visit it, and return its file.
+It starts as active and of priority B.  TEMPLATE follows the front
+matter; by default it is a \"* Tasks\" heading."
+  (let ((denote-templates
+         `((project . ,(concat "#+priority: B\n"
+                               "#+status: " (car +org-project-statuses) "\n"
+                               (or template "#+startup: show2levels\n\n* Tasks\n")))))
+        ;; It would be used instead of the directory given.
+        (denote-use-directory (expand-file-name "Projects" org-directory)))
+    (denote title '("project") 'org denote-use-directory nil 'project)))
 
 (defun +org-project--tasks ()
   "Go to the heading \"* Tasks\" of the current buffer, and return point.
@@ -1321,7 +1339,7 @@ Create it at the end if there is none."
 (defun +org-capture-project-target ()
   "Visit the \"* Tasks\" heading of a project that is read.
 For `org-capture-templates'."
-  (set-buffer (org-capture-target-buffer (+org-read-project "Project: ")))
+  (set-buffer (org-capture-target-buffer (+org-read-project "Project: " nil t)))
   (+org-project--tasks))
 
 (defun +org-refile-to-tasks (&optional any)
@@ -1352,10 +1370,7 @@ does."
 (defun +org-new-project (title)
   "Create a project with TITLE, and start writing its first next action."
   (interactive "sProject title: ")
-  (let ((denote-templates '((project . "#+startup: show2levels\n\n* Tasks\n** NEXT \n")))
-        ;; It would be used instead of the directory given.
-        (denote-use-directory (expand-file-name "Projects" org-directory)))
-    (denote title '("project") 'org denote-use-directory nil 'project))
+  (+org-project--create title "#+startup: show2levels\n\n* Tasks\n** NEXT \n")
   (goto-char (point-max))
   (re-search-backward "^\\*\\* NEXT")
   (delete-region (match-end 0) (line-end-position))
