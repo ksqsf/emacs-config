@@ -209,6 +209,13 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
   (interactive "P")
   (+ai-terminal "claude" "resume" arg))
 
+(defun +agy (&optional arg)
+  "Switch to this project's Antigravity buffer, or start one.
+With C-u, start a new session; with C-u C-u, continue the most
+recent conversation (agy has no resume picker)."
+  (interactive "P")
+  (+ai-terminal "agy" "--continue" arg))
+
 (defun vibe-config ()
   "Start a new Claude Code session in `user-emacs-directory'."
   (interactive)
