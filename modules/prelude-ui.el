@@ -453,12 +453,68 @@
   (setq dashboard-center-content t)
   (setq dashboard-banner-logo-title "Happy Hacking!"))
 
+;; Tabs are padded blocks: the number, the icon of the buffer and its
+;; name, and a dot when the file is modified.  The current one is marked
+;; by a bar, and has its number in the accent color and its icon in
+;; color.  No buttons, as
+;; tabs are driven from the keyboard.
+(defface +tab-bar-tab-number '((t :inherit shadow :weight normal))
+  "Face for the number of a tab."
+  :group 'tab-bar-faces)
+
+(defface +tab-bar-tab-marker '((t :inherit tab-bar-tab-group-current))
+  "Face for the bar before the current tab."
+  :group 'tab-bar-faces)
+
+(defface +tab-bar-tab-number-current '((t :inherit tab-bar-tab-group-current))
+  "Face for the number of the current tab."
+  :group 'tab-bar-faces)
+
+(defface +tab-bar-tab-modified '((t :inherit warning :weight normal))
+  "Face for the dot of a tab whose file is modified."
+  :group 'tab-bar-faces)
+
+(defun +tab-bar--buffer (tab)
+  "Return the buffer TAB is named after, or nil."
+  (unless (alist-get 'explicit-name tab)
+    (get-buffer (alist-get 'name tab))))
+
+(defun +tab-bar-tab-name-format-block (name tab i)
+  "Make NAME of TAB, number I, a block with its number, icon and state."
+  (let* ((current (eq (car tab) 'current-tab))
+         (buffer (+tab-bar--buffer tab))
+         (icon (and buffer
+                    (require 'nerd-icons nil t)
+                    (with-current-buffer buffer (nerd-icons-icon-for-buffer)))))
+    (concat (if current (propertize "▎" 'face '+tab-bar-tab-marker) " ")
+            (propertize (format "%d " i)
+                        'face (if current '+tab-bar-tab-number-current '+tab-bar-tab-number))
+            (cond ((not icon) "")
+                  ;; Its color is kept, but not its font or raise.
+                  (current (propertize (concat icon " ") 'display nil))
+                  (t (concat (substring-no-properties icon) " ")))
+            name
+            (if (and buffer (buffer-file-name buffer) (buffer-modified-p buffer))
+                (propertize " ●" 'face '+tab-bar-tab-modified)
+              "")
+            " ")))
+
 (use-package tab-bar
   :ensure nil
   :bind (("C-<tab>" . tab-next)
          ("C-S-<tab>". tab-previous))
   :custom
-  (tab-bar-history-mode t))
+  (tab-bar-history-mode t)
+  (tab-bar-format '(tab-bar-format-tabs tab-bar-separator))
+  (tab-bar-separator " ")
+  (tab-bar-close-button-show nil)
+  (tab-bar-auto-width nil)
+  (tab-bar-tab-name-truncated-max 24)
+  (tab-bar-tab-name-format-functions
+   '(tab-bar-tab-name-format-truncated
+     +tab-bar-tab-name-format-block
+     tab-bar-tab-name-format-face
+     tab-bar-tab-name-format-mouse-face)))
 
 (use-package tab-bar
   :disabled
