@@ -1845,6 +1845,9 @@ ACTION is a function called with no arguments, or a shell command."
 (use-package consult-denote
   :after denote
   :config
+  ;; Not the subdirectories: they are of no use in `consult-buffer', and
+  ;; finding them scans all of `denote-directory' each time.
+  (setq consult-denote-buffer-sources '(consult-denote-buffer-source))
   (consult-denote-mode +1))
 
 (use-package denote-explore

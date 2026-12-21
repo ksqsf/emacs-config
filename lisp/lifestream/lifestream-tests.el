@@ -1124,8 +1124,12 @@
       (lifestream-record 'eww "visit" '(:id "http://x/2" :file "x" :title "Page"))
       (lifestream-record 'eww "visit" '(:id "http://x/3" :file "x" :title "Page"))
       (lifestream-record 'git "x" '(:id "123" :kind "commit" :title "Commit"))
-      (let ((items (lifestream-consult--items)))
-        ;; The open file and the commit are left out; names are unique.
+      (lifestream-record 'git "x" '(:id "124" :kind "agent" :title "Agent"))
+      (let ((items (cl-letf (((symbol-function 'lifestream-git--past)
+                              (lambda (&rest _) (error "Should not be called"))))
+                     (lifestream-consult--items))))
+        ;; The open file, the commit and the agent are left out; names are
+        ;; unique.
         (should (= 4 (length (delete-dups (copy-sequence items)))))
         (should (equal "✎ b.txt" (substring-no-properties (car (last items)))))
         (should (string-search "[web] x" (lifestream-consult--annotate (car items))))

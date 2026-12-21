@@ -20,9 +20,9 @@
 
 ;;; Commentary:
 
-;; This adds recent documents to `consult-buffer': mail, agent sessions, web
-;; pages, notes and so on.  Type "l SPC" there to see only these.  Files that
-;; `consult-buffer' offers anyway are left out.
+;; This adds recent documents to `consult-buffer': mail, web pages, notes and
+;; so on, see `lifestream-consult-kinds'.  Type "l SPC" there to see only
+;; these.  Files that `consult-buffer' offers anyway are left out.
 ;;
 ;; Lifestream loads this file after Consult.  To turn it off, set
 ;; `lifestream-consult-buffer' to nil.
@@ -34,14 +34,18 @@
 (defvar consult-buffer-sources)
 (defvar consult--buffer-display)
 (defvar recentf-list)
+;; Declared here since `lifestream-consult--documents' binds it.  If the
+;; native compiler took it for a lexical variable, that would do nothing.
+(defvar lifestream--providers)
 
 (defcustom lifestream-consult-limit 100
   "How many recent documents to look at for `consult-buffer'."
   :group 'lifestream
   :type 'natnum)
 
-(defcustom lifestream-consult-exclude-kinds '("commit")
-  "Kinds of documents not to offer in `consult-buffer'."
+(defcustom lifestream-consult-kinds '("file" "note" "mail" "web" "feed")
+  "Kinds of documents to offer in `consult-buffer'.
+Providers of other kinds are not asked for documents, as that may be slow."
   :group 'lifestream
   :type '(repeat string))
 
@@ -59,7 +63,7 @@
        (let ((key (lifestream-doc-key doc))
              (kind (lifestream-doc-kind doc))
              (file (lifestream-doc-file doc)))
-         (or (member kind lifestream-consult-exclude-kinds)
+         (or (not (member kind lifestream-consult-kinds))
              ;; Other documents can be in a file, but are not that file.
              (and (or (equal key file)
                       (when-let* ((provider (car (lifestream--parse-key key))))
@@ -68,7 +72,13 @@
      (with-temp-buffer
        (setq lifestream--limit lifestream-consult-limit
              lifestream--visits t)
-       (take lifestream--limit (lifestream--past))))))
+       ;; Do not make providers list documents that are left out anyway.
+       (let ((lifestream--providers
+              (cl-remove-if-not (lambda (provider)
+                                  (member (lifestream-provider-kind provider)
+                                          lifestream-consult-kinds))
+                                lifestream--providers)))
+         (take lifestream--limit (lifestream--past)))))))
 
 (defun lifestream-consult--items ()
   "Return the candidates, strings with the property `lifestream-document'."
