@@ -80,6 +80,7 @@ It behaves the same as volatile, but is a separate submodule.")
 (require 'prelude-lang-zig)
 (require 'prelude-lang-swift)
 (require 'prelude-lang-lua)
+(require 'prelude-lang-tlaplus)
 
 (require 'prelude-help)
 (require 'prelude-os)
