@@ -45,7 +45,7 @@
 
 (defcustom lifestream-terminal-agents
   '("claude" "codex" "gemini" "opencode" "aider" "goose" "amp" "pi"
-    "copilot" "cursor-agent")
+    "copilot" "cursor-agent" "agy")
   "Names of programs that are coding agents."
   :group 'lifestream
   :type '(repeat string))

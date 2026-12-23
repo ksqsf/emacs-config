@@ -33,6 +33,7 @@
 
 (require 'lifestream)
 (require 'parse-time)
+(require 'url-util)
 
 (defcustom lifestream-agent-logs
   '(("claude" :home "~/.claude" :variable "CLAUDE_CONFIG_DIR"
@@ -47,18 +48,25 @@
     ("pi" :home "~/.pi/agent" :variable "PI_CODING_AGENT_DIR"
      :pattern "sessions/*/*.jsonl"
      :names ("\"type\":\"session_info\"[^\n]*?\"name\":")
-     :resume "pi --session %s"))
+     :resume "pi --session %s")
+    ("agy" :home "~/.gemini/antigravity-cli"
+     :pattern "brain/*/.system_generated/logs/transcript_full.jsonl"
+     :database "conversation_summaries.db"
+     :resume "agy --conversation %s"))
   "Where coding agents keep the logs of their sessions.
 Each element is a program name, followed by these properties:
 
   :home      directory of the program's files
   :variable  environment variable that overrides :home
   :pattern   wildcard pattern for the logs, relative to that directory;
-             their names must end in the session ID, a UUID, and \".jsonl\"
+             their names must end in the session ID, a UUID, and \".jsonl\",
+             or they must be in a directory with the ID as its name
   :skip      regexp; leave out logs that match it near the beginning
   :names     regexps for what precedes the name of the session in the log,
              best first; the last match counts
   :index     file with the names of all sessions, in that directory
+  :database  SQLite database of Antigravity with the directories and names
+             of all sessions, in that directory; the logs do not have them
   :resume    shell command to resume a session, with %s for its ID"
   :group 'lifestream
   :type '(alist :key-type string :value-type plist))
@@ -69,6 +77,7 @@ Each element is a program name, followed by these properties:
 
 (defvar lifestream-agent-logs--cache (make-hash-table :test #'equal)
   "Map from logs to (DIRECTORY . START), or to `skip'.
+If the directory is not in the log, map to START.
 The beginning of a log does not change.")
 
 (defun lifestream-agent-logs--home (properties)
@@ -84,6 +93,12 @@ The beginning of a log does not change.")
      (expand-file-name (plist-get properties :pattern)
                        (lifestream-agent-logs--home properties))
      t)))
+
+(defun lifestream-agent-logs--id (log)
+  "Return the ID of the session that LOG belongs to, or nil."
+  (and (or (string-match "\\([0-9a-f-]\\{36\\}\\)\\.jsonl\\'" log)
+           (string-match "/\\([0-9a-f-]\\{36\\}\\)/" log))
+       (match-string 1 log)))
 
 (defun lifestream-agent-logs--string (key)
   "Return the first string value of KEY in the current buffer, or nil."
@@ -111,17 +126,36 @@ Return (DIRECTORY . START), or `skip', or nil if there is nothing yet."
              (cons (file-name-as-directory directory)
                    (float-time (parse-iso8601-time-string start))))))))
 
+(defun lifestream-agent-logs--read-start (log)
+  "Return the time of the first entry of LOG, one of Antigravity, or nil."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally log nil 0 8192)
+    (when-let* ((start (lifestream-agent-logs--string "created_at")))
+      (float-time (parse-iso8601-time-string start)))))
+
+(defun lifestream-agent-logs--head (properties id log)
+  "Return (DIRECTORY . START) of the session with ID, or `skip', or nil.
+LOG is its log, and PROPERTIES are those of its program."
+  (if (plist-get properties :database)
+      (when-let* ((entry (lifestream-agent-logs--database-entry properties id))
+                  (start (with-memoization
+                             (gethash log lifestream-agent-logs--cache)
+                           (ignore-errors
+                             (lifestream-agent-logs--read-start log)))))
+        (cons (car entry) start))
+    (with-memoization (gethash log lifestream-agent-logs--cache)
+      (ignore-errors
+        (lifestream-agent-logs--read log (plist-get properties :skip))))))
+
 (defun lifestream-agent-logs-sessions (program)
   "Return all sessions of PROGRAM that have a log, in any order.
 Leave out those in remote directories."
-  (let ((skip (plist-get (cdr (assoc program lifestream-agent-logs)) :skip)))
+  (let ((properties (cdr (assoc program lifestream-agent-logs))))
     (cl-loop
      for log in (lifestream-agent-logs--files program)
-     for id = (and (string-match "\\([0-9a-f-]\\{36\\}\\)\\.jsonl\\'" log)
-                   (match-string 1 log))
-     for head = (and id (with-memoization
-                            (gethash log lifestream-agent-logs--cache)
-                          (ignore-errors (lifestream-agent-logs--read log skip))))
+     for id = (lifestream-agent-logs--id log)
+     for head = (and id (lifestream-agent-logs--head properties id log))
      ;; Merely looking at a remote directory would connect to it.
      for attributes = (and (consp head)
                            (not (file-remote-p (car head)))
@@ -157,7 +191,12 @@ program runs twice in the same directory."
 Then return the last value.  If there is no FILE, return nil."
   (when-let* ((attributes (file-attributes file)))
     (let ((time (file-attribute-modification-time attributes))
+          ;; SQLite writes changes to this file first.
+          (wal (file-attributes (concat file "-wal")))
           (cached (gethash file lifestream-agent-logs--names)))
+      (when wal
+        (let ((changed (file-attribute-modification-time wal)))
+          (when (time-less-p time changed) (setq time changed))))
       (unless (and cached (time-equal-p time (car cached)))
         (setq cached (cons time (ignore-errors (funcall function file))))
         (puthash file cached lifestream-agent-logs--names))
@@ -194,6 +233,59 @@ The first of REGEXPS that is found counts."
         (forward-line 1)))
     names))
 
+(defun lifestream-agent-logs--uri-directory (uris)
+  "Return the directory of the first local one of URIS, a JSON array, or nil."
+  (when-let* ((uri (cl-find-if (lambda (uri) (string-prefix-p "file:///" uri))
+                               (json-parse-string uris))))
+    (file-name-as-directory
+     (decode-coding-string
+      (url-unhex-string (encode-coding-string
+                         (string-remove-prefix "file://" uri) 'utf-8))
+      'utf-8))))
+
+(defun lifestream-agent-logs--read-database (file)
+  "Return a hash table from session IDs to (DIRECTORY . NAME), read from FILE.
+Leave out sessions that were started by another one.  NAME can be nil."
+  (let ((sessions (make-hash-table :test #'equal))
+        ;; Emacs 29 cannot open it read-only.
+        (db (if (eql 1 (cdr (func-arity 'sqlite-open)))
+                (sqlite-open file)
+              (with-no-warnings (sqlite-open file t)))))
+    (unwind-protect
+        (progn
+          (pcase-dolist (`(,id ,uris ,name)
+                         (sqlite-select
+                          db "SELECT conversation_id, workspace_uris, title
+                              FROM conversation_summaries
+                              WHERE parent_conversation_id = ''"))
+            (when-let* ((directory
+                         (ignore-errors
+                           (lifestream-agent-logs--uri-directory uris))))
+              (puthash id (cons directory (and (not (equal name "")) name))
+                       sessions)))
+          ;; Old sessions have their name only here.  The preview is no
+          ;; substitute, as it can be what the user typed.
+          (ignore-errors
+            (pcase-dolist (`(,id ,name)
+                           (sqlite-select
+                            db "SELECT conversation_id, title
+                                FROM conversations_fts
+                                WHERE chunk_index = -1 AND title <> ''"))
+              (when-let* ((entry (gethash id sessions)))
+                (unless (cdr entry) (setcdr entry name))))))
+      (sqlite-close db))
+    sessions))
+
+(defun lifestream-agent-logs--database-entry (properties id)
+  "Return (DIRECTORY . NAME) of the session with ID, or nil.
+PROPERTIES are those of its program, which has a :database."
+  (when-let* ((sessions (lifestream-agent-logs--cached
+                         (expand-file-name
+                          (plist-get properties :database)
+                          (lifestream-agent-logs--home properties))
+                         #'lifestream-agent-logs--read-database)))
+    (gethash id sessions)))
+
 (defun lifestream-agent-logs-name (program id log)
   "Return the name of the session of PROGRAM with ID, or nil.
 LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
@@ -210,12 +302,15 @@ LOG is its log.  If `lifestream-agent-titles' is nil, return nil."
                             (expand-file-name
                              index (lifestream-agent-logs--home properties))
                             #'lifestream-agent-logs--read-index)))
-          (gethash id names)))))))
+          (gethash id names)))
+       ((plist-get properties :database)
+        (cdr (lifestream-agent-logs--database-entry properties id)))))))
 
 (defun lifestream-agent-logs-find-name (program id)
   "Return the name of the session of PROGRAM with ID, or nil."
   (when-let* ((log (cl-find-if (lambda (log)
-                                 (string-suffix-p (concat id ".jsonl") log))
+                                 (or (string-suffix-p (concat id ".jsonl") log)
+                                     (equal id (lifestream-agent-logs--id log))))
                                (lifestream-agent-logs--files program))))
     (lifestream-agent-logs-name program id log)))
 
@@ -258,22 +353,42 @@ Return nil if this is not known, or if it is gone."
   (car (sort (copy-sequence words)
              (lambda (a b) (> (length a) (length b))))))
 
-(defun lifestream-agent-logs--regexp (word)
-  "Return an extended regexp for lines of a log with WORD in a message.
+(defun lifestream-agent-logs--regexps (word)
+  "Return extended regexps for lines of a log with WORD in a message.
 The word must be in a string that is the text of the message: logs are
 mostly output of tools, which takes long to read."
-  (let ((json (substring (decode-coding-string (json-serialize word) 'utf-8)
-                         1 -1)))
-    ;; This is how it is written inside of a JSON string.
-    (concat "\"role\": ?\"(user|assistant)\""
-            "(, ?\"content\": ?\"|.*\"text\": ?\")([^\"\\\\]|\\\\.)*"
-            (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&" json))))
+  (let* ((json (substring (decode-coding-string (json-serialize word) 'utf-8)
+                          1 -1))
+         ;; This is how it is written inside of a JSON string.
+         (text (concat "([^\"\\\\]|\\\\.)*"
+                       (replace-regexp-in-string "[][\\.*+?(){}|^$]" "\\\\\\&"
+                                                 json))))
+    (list (concat "\"role\": ?\"(user|assistant)\""
+                  "(, ?\"content\": ?\"|.*\"text\": ?\")" text)
+          ;; Antigravity.
+          (concat "^\\{\"step_index\":[^\"]*\"source\":\"[A-Z_]*\","
+                  "\"type\":\"(USER_INPUT|PLANNER_RESPONSE)\","
+                  ".*\"content\":\"" text))))
+
+(defun lifestream-agent-logs--request (content)
+  "Return what the user wrote in CONTENT, a message to Antigravity, or nil."
+  (when (and (stringp content)
+             (string-match (rx bos (* space) "<USER_REQUEST>" (? "\n")
+                               (group (*? anychar))
+                               (? "\n") "</USER_REQUEST>")
+                           content))
+    (match-string 1 content)))
 
 (defun lifestream-agent-logs--message (entry)
   "Return (ROLE . TEXT) of the log ENTRY, an alist, or nil.
-The programs use about the same format for messages."
+Most programs use about the same format for messages."
   (let-alist entry
     (let* ((message (pcase .type
+                      ("USER_INPUT"
+                       `((role . "user")
+                         (content . ,(lifestream-agent-logs--request .content))))
+                      ("PLANNER_RESPONSE"
+                       `((role . "assistant") (content . ,.content)))
                       ((or "user" "assistant" "message") .message)
                       ("response_item" .payload)))
            (role (alist-get 'role message))
@@ -332,7 +447,7 @@ printed is not searched, nor is text that the programs add to messages."
               (word (lifestream-agent-logs--longest words)))
     (list
      (cons (lifestream-search-grep
-            (list (lifestream-agent-logs--regexp word))
+            (lifestream-agent-logs--regexps word)
             (mapcar #'lifestream-agent-session-log sessions)
             'regexp 'text (and (lifestream-search-exact-p word) 'exact))
            (lambda ()

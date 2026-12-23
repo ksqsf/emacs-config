@@ -50,6 +50,14 @@
            (append (mapcar (lambda (variable) (concat variable "=" dir "none"))
                            '("CLAUDE_CONFIG_DIR" "CODEX_HOME" "PI_CODING_AGENT_DIR"))
                    process-environment))
+          ;; Antigravity has no such variable.
+          (lifestream-agent-logs
+           (mapcar (lambda (agent)
+                     (if (equal (car agent) "agy")
+                         `("agy" :home ,(concat dir "agy") ,@(cdr agent))
+                       agent))
+                   (progn (require 'lifestream-agent-logs)
+                          lifestream-agent-logs)))
           ;; Do not add test projects to the user's list.
           (project-list-file (expand-file-name "projects" dir))
           (project--list 'unset))
@@ -1826,6 +1834,80 @@
   (lifestream-tests--with-env
     (let ((log (expand-file-name "l" dir))) (let ((coding-system-for-write 'utf-8)) (write-region "{\"cwd\":\"/tmp/笔记\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n" nil log))
       (should (equal "/tmp/笔记/" (car (lifestream-agent-logs--read log nil)))))))
+
+(defun lifestream-tests--agy-database (dir rows)
+  "Create the database of Antigravity in DIR with ROWS.
+Each is a list of ID, URIs, title, ID of the parent, and indexed title."
+  (make-directory dir t)
+  (let ((db (sqlite-open (expand-file-name "conversation_summaries.db" dir))))
+    (sqlite-execute db "CREATE TABLE conversation_summaries
+      (conversation_id, workspace_uris, title, preview, parent_conversation_id)")
+    (sqlite-execute db "CREATE TABLE conversations_fts
+      (conversation_id, chunk_index, title)")
+    (pcase-dolist (`(,id ,uris ,title ,parent ,indexed) rows)
+      (sqlite-execute db "INSERT INTO conversation_summaries VALUES (?,?,?,'typed',?)"
+                      (list id uris title parent))
+      (sqlite-execute db "INSERT INTO conversations_fts VALUES (?,-1,?)"
+                      (list id indexed)))
+    (sqlite-close db)))
+
+(ert-deftest lifestream-agent-logs-antigravity ()
+  (lifestream-tests--with-env
+    (let* ((agy (concat dir "agy/"))
+           (work (file-name-as-directory (expand-file-name "论 文" dir)))
+           (uri (json-serialize
+                 (vector "vscode-remote://x/y"
+                         (concat "file://" dir "%E8%AE%BA%20%E6%96%87"))))
+           (id (lambda (n) (format "%08d-0000-0000-0000-000000000000" n)))
+           (log (lambda (n) (format "%sbrain/%s/.system_generated/logs/transcript_full.jsonl"
+                                    agy (funcall id n))))
+           (start (format-time-string "%FT%TZ" (- (float-time) 1000) t))
+           (search
+            (lambda (word)
+              (let* ((words (list word))
+                     (job (car (lifestream-agent-logs-search
+                                words nil #'lifestream-agent-session-id))))
+                (with-temp-buffer
+                  (apply #'call-process (caar job) nil '(t nil) nil (cdar job))
+                  (goto-char (point-min))
+                  (funcall (cdr job)))))))
+      (require 'lifestream-search)
+      (make-directory work)
+      (lifestream-tests--agy-database
+       agy `((,(funcall id 1) ,uri "标题" "" "Old")
+             (,(funcall id 2) "[\"file:///gone/away\"]" "" "" "Indexed")
+             (,(funcall id 3) ,uri "" ,(funcall id 1) "")
+             (,(funcall id 4) ,uri "" "" "")
+             (,(funcall id 5) "[]" "Nowhere" "" "")))
+      (dolist (n '(1 2 3 5 6))
+        (lifestream-tests--log
+         (funcall log n)
+         `((:step_index 0 :source "USER_EXPLICIT" :type "USER_INPUT" :created_at ,start
+            :content "<USER_REQUEST>\nfix \"it\"\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmetaish\n</ADDITIONAL_METADATA>")
+           (:step_index 1 :source "MODEL" :type "PLANNER_RESPONSE" :created_at ,start
+            :content "用树解析器" :thinking "hidden"
+            :tool_calls [(:name "x" :args (:content "toolish"))])
+           (:step_index 2 :source "MODEL" :type "GENERIC" :created_at ,start
+            :content "printed"))
+         (* 100 n)))
+      (lifestream-mode 1)
+      (lifestream-terminal-mode 1)
+      (let ((lifestream--visits t) (lifestream--limit 20))
+        ;; Not those of subagents, without a log, or without a directory.
+        (should (equal (mapcar #'lifestream-doc-title (lifestream--past))
+                       '("agy · 标题" "agy · Indexed"))))
+      (should (equal work (lifestream-agent-logs-directory "agy" (funcall id 1))))
+      (should (equal "标题" (lifestream-agent-logs-find-name "agy" (funcall id 1))))
+      (should (equal (funcall id 1) (lifestream-agent-logs-running
+                                     "agy" work (- (float-time) 500))))
+      (should (equal "agy --conversation abc"
+                     (lifestream-agent-logs-resume-command "agy" "abc")))
+      (should (equal (cdr (assoc (funcall id 1) (funcall search "\"it\"")))
+                     '(("you" . "fix \"it\""))))
+      (should (equal (cdr (assoc (funcall id 2) (funcall search "解析")))
+                     '(("agent" . "用树解析器"))))
+      (dolist (word '("metaish" "hidden" "toolish" "printed"))
+        (should-not (funcall search word))))))
 
 (ert-deftest lifestream-header-line-percent ()
   (with-temp-buffer (lifestream-view-mode) (setq lifestream--directory "/a%b/") (should (string-match-p "a%%b" (lifestream--header-line)))))
