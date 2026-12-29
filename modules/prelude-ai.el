@@ -175,27 +175,33 @@ C-c C-c to finish and C-c C-k to cancel."
 
 (defun +ai-terminal (command resume-arg arg)
   "Open COMMAND in a project terminal that closes on exit.
-ARG is the raw prefix: C-u starts fresh; C-u C-u adds RESUME-ARG."
+ARG is the raw prefix: C-u starts fresh; C-u C-u adds RESUME-ARG.
+While `wingman-mode' is on, the agent works through this Emacs."
   (require 'ghostel)
   (require 'with-editor)
+  (require 'wingman)
   (let* ((project (project-current t))
+         (args (wingman-agent-arguments command))
          (default-directory (project-root project))
          (ghostel-buffer-name (format "*%s-%s*" (project-name project) command))
-         (ghostel-shell (if (equal arg '(16)) "/bin/sh" command))
+         (ghostel-shell (if (equal arg '(16)) "/bin/sh" (if args (cons command args) command)))
          ;; Let with-editor export $EDITOR (emacsclient + socket).
          (ghostel-pre-spawn-hook (append ghostel-pre-spawn-hook
                                          '(with-editor-export-editor)))
          ;; Emacs may carry proxy vars (see `proxy'); agents should
          ;; see the same network as a plain shell.
          (process-environment
-          (append '("http_proxy" "https_proxy" "all_proxy"
+          (append (list (concat "WINGMAN_SOCKET=" (expand-file-name (wingman-mcp-socket))))
+                  '("http_proxy" "https_proxy" "all_proxy"
                     "HTTP_PROXY" "HTTPS_PROXY" "ALL_PROXY")
                   process-environment)))
     (with-current-buffer (ghostel arg)
       (setq-local ghostel-kill-buffer-on-exit t
                   ghostel-set-title-function nil)
       (when (equal arg '(16))
-        (ghostel-send-string (format "exec %s %s\n" command resume-arg))))))
+        (ghostel-send-string (format "exec %s %s\n"
+                                     (mapconcat #'shell-quote-argument (cons command args) " ")
+                                     resume-arg))))))
 
 (defun +codex (&optional arg)
   "Switch to this project's Codex buffer, or start one.
@@ -207,7 +213,7 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
   "Create or switch to this project's Claude Code.
 With C-u, start a new session; with C-u C-u, pick a session to resume."
   (interactive "P")
-  (+ai-terminal "claude" "resume" arg))
+  (+ai-terminal "claude" "--resume" arg))
 
 (defun +agy (&optional arg)
   "Switch to this project's Antigravity buffer, or start one.
@@ -240,6 +246,13 @@ With C-u, start a new session; with C-u C-u, pick a session to resume."
   :config
   ;; rendering streamed chunks causes excessive loads on the gc.
   (setq codex-ide-renderer-render-markdown-during-streaming nil))
+
+(use-package wingman
+  :load-path "lisp/wingman"
+  :commands (wingman-mode wingman-timeline wingman-shell)
+  :bind-keymap ("C-c w" . wingman-command-map)
+  :custom
+  (wingman-explain-function #'+wingman-explain))
 
 
 ;;
